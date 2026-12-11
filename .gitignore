@@ -1,0 +1,36 @@
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*~
+
+# Secrets and credentials
+.env*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets.*
+*.local.*
+
+# Data and audio caches
+data/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.aac
+
+# Songs and sheet music scans: local only (copyright + privacy)
+songs/*
+!songs/README.md
+*.pdf
