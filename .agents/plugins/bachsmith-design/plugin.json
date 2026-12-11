@@ -1,0 +1,11 @@
+{
+  "name": "bachsmith-design",
+  "displayName": "Bachsmith Design Team",
+  "version": "0.1.0",
+  "description": "Design subagents and multi-agent orchestrator for Bachsmith architecture, MIDI input, offline charting, gameplay/visuals, and adversarial design review.",
+  "suggestedPrompts": [
+    "Run the Bachsmith design orchestrator to prepare the M0 stack proposal",
+    "Review our chart format and MIDI hit-event contracts with the design critic",
+    "Fan out M1, M2, and M3 interface design after the stack decision"
+  ]
+}

@@ -2,10 +2,11 @@
 
 Status: draft. Items marked **(decided 2026-12-10)** are decided; everything else is not final.
 
-## Players
+## Players & Personas
 
-- **The drummer (player 1):** Roland TD-07KV electronic V-Drums kit, connected over USB MIDI.
-- **The clarinetist (player 2):** mic input.
+- **The drummer (live player):** Plays on a Roland TD-07KV electronic V-Drums kit over USB MIDI, watching a Windows 11 PC connected to a TV. Needs near-zero setup: pick a song, plug in, play.
+- **The song curator (out-of-band prep):** Prepares and imports charts ahead of time (offline tools or out-of-band AI transcription) into the local song library so the live app stays 100% local and friction-free.
+- **Future players (deferred):** Clarinet / mic-input instruments are out of scope until drums v1 is complete and will likely use a separate game mode **(decided 2026-12-11)**.
 
 ## Motivation
 
@@ -22,23 +23,33 @@ Space Invaders style, not a Guitar Hero / Clone Hero clone.
 
 ## Visuals
 
-Very appealing, expressive, and beautiful: something anyone would want to watch. Doesn't have to be state-of-the-art graphics.
+- **Vector Arcade aesthetic (decided 2026-12-11):** High-contrast, expressive, glowing vector graphics that look great on a living-room TV from behind the drum kit—something anyone would want to watch without needing heavy sprite pipelines.
 
-## Scoring and failure (decided 2026-12-10)
+## Scoring and failure (decided 2026-12-10, updated 2026-12-11)
 
 - No-fail: the player can never fail or get a game over.
 - Scores can be low and serve as a measure of progress.
+- **Forgiving timing windows (decided 2026-12-11):** Tiered points awarded within ±300 ms; hits up to ~750 ms are still caught before being counted as a miss.
+
+## Platform & Audio Routing (decided 2026-12-11)
+
+- **Platform:** Windows 11 desktop first (cross-platform desktop later). Live app runs 100% locally at zero cost with no paid or external dependencies.
+- **Display:** Connected to a TV alongside the drum kit (16:9 big-screen legibility).
+- **Audio routing:** PC sends backing track audio to the TD-07KV (USB Audio or aux); the drummer wears headphones plugged into the TD-07KV. The game only plays the backing track (no PC drum audio synthesis needed).
+- **Practice controls:** Pitch-preserving tempo slow-down in v1; section looping deferred unless trivial in the chosen stack.
 
 ## Inputs
 
 ### Drum kit
 - Roland TD-07KV over USB MIDI.
-- Roughly 8 inputs: kick, snare (head + rim), 3 toms, hi-hat (open/closed via pedal), crash, ride.
+- Roughly 8 inputs: kick, snare (head + rim), 3 toms, hi-hat, crash, ride.
+- **Hi-hat easy mode (decided 2026-12-11):** Treat hi-hat as a single boolean hit regardless of pedal open/closed state.
+- Simultaneous multi-pad hits are supported in Phase 1.
 - Pad-to-lane mapping must be configurable.
 
 ### Song
 - An audio file (mp3, wav, or whatever works).
-- Pre-analyzed offline (not real-time) into a dynamic note track (the chart) **(decided 2026-12-10)**.
+- Pre-analyzed out-of-band (not real-time) into a dynamic note track (the chart) **(decided 2026-12-10, updated 2026-12-11)**. Out-of-band prep may use local tools or AI transcription, producing charts imported into the zero-cost local app.
 
 ### Percussion sheet music (optional second input)
 - A scan or photo of the percussion part, sent separately from the audio.
@@ -61,11 +72,12 @@ Very appealing, expressive, and beautiful: something anyone would want to watch.
 
 Minimal setup. Pick a song, get a chart, plug in, play.
 
-## Non-goals (for now)
+## Non-goals (for v1)
 
-- Chords and polyphony.
-- Real-time song analysis.
+- Clarinet / mic input and pitched instruments (deferred to a separate future game mode; drums-only until v1 ships).
+- Real-time / on-the-fly song analysis.
 - Fail states.
+- Paid or cloud runtime dependencies in the live app.
 
 ## Hypotheses to test (NOT decisions)
 

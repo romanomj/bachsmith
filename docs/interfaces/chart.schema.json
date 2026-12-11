@@ -1,0 +1,439 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bachsmith.local/schemas/chart-1.0-draft.schema.json",
+  "title": "Bachsmith Song Chart (1.0-draft)",
+  "description": "File contract between offline charting tools (tools/) and the live Bachsmith runtime (src/).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format_version",
+    "song",
+    "timing",
+    "notes"
+  ],
+  "properties": {
+    "format_version": {
+      "const": "1.0-draft",
+      "description": "Exact chart format version identifier."
+    },
+    "song": {
+      "$ref": "#/$defs/SongMetadata"
+    },
+    "timing": {
+      "$ref": "#/$defs/ChartTiming"
+    },
+    "notes": {
+      "type": "array",
+      "description": "Playable percussion notes sorted stably ascending by (time_s, lane, id). Simultaneous hits share identical time_s with distinct lanes.",
+      "items": {
+        "$ref": "#/$defs/Note"
+      }
+    }
+  },
+  "$defs": {
+    "LaneId": {
+      "type": "string",
+      "description": "Canonical drum kit lane identifier shared across all Bachsmith modules (owned by bachsmith-core).",
+      "enum": [
+        "crash",
+        "hihat",
+        "kick",
+        "ride",
+        "snare",
+        "tom1",
+        "tom2",
+        "tom3"
+      ]
+    },
+    "ChartSource": {
+      "type": "string",
+      "description": "Provenance of the chart data.",
+      "enum": [
+        "sheet",
+        "audio",
+        "manual",
+        "mixed",
+        "synthetic"
+      ]
+    },
+    "NoteType": {
+      "type": "string",
+      "description": "Single strike or sustained rapid drum roll.",
+      "enum": [
+        "hit",
+        "roll"
+      ]
+    },
+    "Articulation": {
+      "type": "string",
+      "description": "Optional percussion articulation metadata (informational/visual accent; does not alter single-hit scoring).",
+      "enum": [
+        "normal",
+        "flam"
+      ]
+    },
+    "SongMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "audio_file",
+        "duration_s",
+        "chart_source"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Human-readable display title (must not contain personal information)."
+        },
+        "audio_file": {
+          "type": "string",
+          "minLength": 5,
+          "pattern": "^[^/\\\\:][^\\\\:]*\\.(mp3|wav|ogg|flac|MP3|WAV|OGG|FLAC)$",
+          "not": {
+            "pattern": "(^|/)\\.\\.($|/)|//"
+          },
+          "description": "Relative POSIX path (forward slashes '/' only) to the backing audio file inside songs/<piece>/ (no backslashes, leading '/', drive letters, empty segments, or '..' traversal)."
+        },
+        "duration_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Total duration of the backing audio in seconds."
+        },
+        "chart_source": {
+          "$ref": "#/$defs/ChartSource"
+        },
+        "active_lanes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/LaneId"
+          },
+          "description": "Optional unordered set of canonical lanes active in this song (display order is always canonicalized by the renderer's ergonomic kit order or left-handed mirror). If present, every notes[].lane must belong to this set."
+        }
+      }
+    },
+    "TempoPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "time_s",
+        "bpm",
+        "time_signature"
+      ],
+      "properties": {
+        "time_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Original song timestamp in seconds where this tempo/meter begins (strictly increasing across tempo_map)."
+        },
+        "bpm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 400,
+          "description": "Beats per minute at this point."
+        },
+        "time_signature": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*/(1|2|4|8|16|32)$",
+          "description": "Meter string such as '4/4', '3/4', or '6/8'."
+        }
+      }
+    },
+    "ChartTiming": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "audio_offset_s",
+        "pre_roll_s",
+        "tempo_map"
+      ],
+      "properties": {
+        "audio_offset_s": {
+          "type": "number",
+          "description": "Global shift in seconds added to all note times (positive shifts notes later in the audio)."
+        },
+        "pre_roll_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Lead-in seconds before t = 0.0 so notes near the beginning descend cleanly during negative pre-roll."
+        },
+        "tempo_map": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TempoPoint"
+          },
+          "description": "Optional ordered list of tempo and time-signature markers."
+        }
+      }
+    },
+    "Note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "time_s",
+        "lane",
+        "source_instrument",
+        "note_type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "description": "Stable unique identifier for this note within the chart."
+        },
+        "time_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Note onset time in original song seconds (<= song.duration_s)."
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "source_instrument": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Instrument name as written in the source sheet music or transcription."
+        },
+        "note_type": {
+          "$ref": "#/$defs/NoteType"
+        },
+        "duration_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Required positive duration in seconds when note_type is 'roll'; omitted or null when note_type is 'hit'."
+        },
+        "articulation": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Articulation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional percussion articulation ('normal', 'flam', or null)."
+        },
+        "velocity": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Optional normalized dynamic intensity in [0.0, 1.0]."
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Optional auto-charting confidence in [0.0, 1.0]."
+        }
+      },
+      "if": {
+        "properties": {
+          "note_type": {
+            "const": "roll"
+          }
+        },
+        "required": [
+          "note_type"
+        ]
+      },
+      "then": {
+        "required": [
+          "duration_s"
+        ],
+        "properties": {
+          "duration_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "duration_s": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "RangeShiftPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_s",
+        "end_s",
+        "time_delta_s"
+      ],
+      "properties": {
+        "start_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Inclusive start of the base-chart time range in seconds (start_s <= end_s)."
+        },
+        "end_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Inclusive end of the base-chart time range in seconds (end_s >= start_s)."
+        },
+        "time_delta_s": {
+          "type": "number",
+          "description": "Offset in seconds added to time_s for every remaining base note whose original time_s lies in [start_s, end_s]."
+        }
+      }
+    },
+    "NoteShiftPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "description": "Target note id in chart.json."
+        },
+        "time_delta_s": {
+          "type": "number",
+          "default": 0,
+          "description": "Offset in seconds added to the target note's time_s (defaults to 0.0)."
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId",
+          "description": "Optional replacement canonical lane (overrides lane_remaps for this note)."
+        },
+        "note_type": {
+          "$ref": "#/$defs/NoteType",
+          "description": "Optional replacement note_type."
+        },
+        "duration_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Optional replacement roll duration in seconds (required > 0 if changing note_type to 'roll')."
+        },
+        "articulation": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Articulation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional replacement articulation ('normal', 'flam', or null)."
+        }
+      }
+    },
+    "ChartOverrides": {
+      "title": "Bachsmith Chart Overrides (1.0-draft)",
+      "description": "Non-destructive sibling overlay stored in songs/<piece>/chart.overrides.json. All time/offset fields are in seconds (_s).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format_version"
+      ],
+      "properties": {
+        "format_version": {
+          "const": "1.0-draft"
+        },
+        "audio_offset_delta_s": {
+          "type": "number",
+          "default": 0,
+          "description": "Additional offset in seconds added to chart.timing.audio_offset_s (e.g., from pause/summary +/-10 ms nudges)."
+        },
+        "pre_roll_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Optional replacement pre-roll duration in seconds."
+        },
+        "active_lanes": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/LaneId"
+              }
+            }
+          ],
+          "description": "Optional replacement unordered set of active lanes (display order is always canonicalized by the renderer)."
+        },
+        "lane_remaps": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/LaneId"
+          },
+          "default": {},
+          "description": "Optional map of exact source_instrument string -> canonical LaneId applied to remaining base notes before per-note shift_notes."
+        },
+        "delete_note_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$"
+          },
+          "default": [],
+          "description": "Base note ids omitted during playback."
+        },
+        "shift_ranges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RangeShiftPatch"
+          },
+          "default": [],
+          "description": "Range timing shifts applied in order to remaining base notes whose original time_s falls within [start_s, end_s]."
+        },
+        "shift_notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NoteShiftPatch"
+          },
+          "default": [],
+          "description": "Per-note timing/lane/type/articulation patches applied in order after shift_ranges."
+        },
+        "add_notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Note"
+          },
+          "default": [],
+          "description": "Additional notes appended with unique ids not colliding with remaining base notes."
+        }
+      }
+    }
+  }
+}

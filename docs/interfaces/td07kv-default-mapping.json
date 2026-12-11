@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "profile_name": "Roland TD-07KV Default",
+  "kit_model": "Roland TD-07KV",
+  "midi_channel": 10,
+  "accept_all_channels": false,
+  "easy_mode_hihat": true,
+  "hihat_pedal_triggers_hit": false,
+  "hihat_cc": 4,
+  "hihat_closed_cc_threshold": 64,
+  "default_min_velocity": 1,
+  "preferred_port_patterns": [
+    "TD-07",
+    "Roland"
+  ],
+  "pad_settings": {
+    "kick": {
+      "debounce_ms": 35.0,
+      "min_velocity": 1
+    },
+    "snare": {
+      "debounce_ms": 25.0,
+      "min_velocity": 1
+    },
+    "hihat": {
+      "debounce_ms": 30.0,
+      "min_velocity": 1
+    },
+    "tom1": {
+      "debounce_ms": 25.0,
+      "min_velocity": 1
+    },
+    "tom2": {
+      "debounce_ms": 25.0,
+      "min_velocity": 1
+    },
+    "tom3": {
+      "debounce_ms": 25.0,
+      "min_velocity": 1
+    },
+    "crash1": {
+      "debounce_ms": 40.0,
+      "min_velocity": 1
+    },
+    "crash2": {
+      "debounce_ms": 40.0,
+      "min_velocity": 1
+    },
+    "ride": {
+      "debounce_ms": 35.0,
+      "min_velocity": 1
+    },
+    "aux": {
+      "debounce_ms": 30.0,
+      "min_velocity": 1
+    }
+  },
+  "notes": [
+    {
+      "note": 36,
+      "pad": "kick",
+      "zone": "head",
+      "lane": "kick",
+      "hihat_state": null,
+      "label": "Kick"
+    },
+    {
+      "note": 38,
+      "pad": "snare",
+      "zone": "head",
+      "lane": "snare",
+      "hihat_state": null,
+      "label": "Snare Head"
+    },
+    {
+      "note": 40,
+      "pad": "snare",
+      "zone": "rim",
+      "lane": "snare",
+      "hihat_state": null,
+      "label": "Snare Rim"
+    },
+    {
+      "note": 37,
+      "pad": "snare",
+      "zone": "cross_stick",
+      "lane": "snare",
+      "hihat_state": null,
+      "label": "Snare Cross-Stick"
+    },
+    {
+      "note": 48,
+      "pad": "tom1",
+      "zone": "head",
+      "lane": "tom1",
+      "hihat_state": null,
+      "label": "Tom 1"
+    },
+    {
+      "note": 45,
+      "pad": "tom2",
+      "zone": "head",
+      "lane": "tom2",
+      "hihat_state": null,
+      "label": "Tom 2"
+    },
+    {
+      "note": 43,
+      "pad": "tom3",
+      "zone": "head",
+      "lane": "tom3",
+      "hihat_state": null,
+      "label": "Tom 3"
+    },
+    {
+      "note": 46,
+      "pad": "hihat",
+      "zone": "bow",
+      "lane": "hihat",
+      "hihat_state": "open",
+      "label": "Hi-Hat Open Bow"
+    },
+    {
+      "note": 26,
+      "pad": "hihat",
+      "zone": "edge",
+      "lane": "hihat",
+      "hihat_state": "open",
+      "label": "Hi-Hat Open Edge"
+    },
+    {
+      "note": 42,
+      "pad": "hihat",
+      "zone": "bow",
+      "lane": "hihat",
+      "hihat_state": "closed",
+      "label": "Hi-Hat Closed Bow"
+    },
+    {
+      "note": 22,
+      "pad": "hihat",
+      "zone": "edge",
+      "lane": "hihat",
+      "hihat_state": "closed",
+      "label": "Hi-Hat Closed Edge"
+    },
+    {
+      "note": 44,
+      "pad": "hihat",
+      "zone": "pedal",
+      "lane": "hihat",
+      "hihat_state": "pedal_close",
+      "label": "Hi-Hat Pedal Close"
+    },
+    {
+      "note": 49,
+      "pad": "crash1",
+      "zone": "bow",
+      "lane": "crash",
+      "hihat_state": null,
+      "label": "Crash 1 Bow"
+    },
+    {
+      "note": 55,
+      "pad": "crash1",
+      "zone": "edge",
+      "lane": "crash",
+      "hihat_state": null,
+      "label": "Crash 1 Edge"
+    },
+    {
+      "note": 57,
+      "pad": "crash2",
+      "zone": "bow",
+      "lane": "crash",
+      "hihat_state": null,
+      "label": "Crash 2 Bow"
+    },
+    {
+      "note": 52,
+      "pad": "crash2",
+      "zone": "edge",
+      "lane": "crash",
+      "hihat_state": null,
+      "label": "Crash 2 Edge"
+    },
+    {
+      "note": 51,
+      "pad": "ride",
+      "zone": "bow",
+      "lane": "ride",
+      "hihat_state": null,
+      "label": "Ride Bow"
+    },
+    {
+      "note": 59,
+      "pad": "ride",
+      "zone": "edge",
+      "lane": "ride",
+      "hihat_state": null,
+      "label": "Ride Edge"
+    },
+    {
+      "note": 53,
+      "pad": "ride",
+      "zone": "bell",
+      "lane": "ride",
+      "hihat_state": null,
+      "label": "Ride Bell"
+    }
+  ]
+}

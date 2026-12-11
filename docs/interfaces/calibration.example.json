@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "audio_hit_offset_ms": 28.5,
+  "tv_visual_offset_ms": 45.0,
+  "audio_output": {
+    "device_id": "wasapi-example-td07-usb-audio-endpoint",
+    "device_name_hint": "TD-07",
+    "sample_rate_hz": 48000
+  },
+  "midi_input": {
+    "preferred_port_name": "TD-07",
+    "mapping_profile_path": "td07kv-default-mapping.json"
+  },
+  "last_calibration_stats": {
+    "audio_hit_samples": 14,
+    "audio_hit_iqr_ms": 9.2,
+    "calibrated_at_utc": "2026-12-11T00:00:00Z"
+  }
+}

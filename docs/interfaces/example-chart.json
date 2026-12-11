@@ -1,0 +1,269 @@
+{
+  "format_version": "1.0-draft",
+  "song": {
+    "title": "Synthetic March Study No. 1",
+    "audio_file": "synthetic-march-study.wav",
+    "duration_s": 14.0,
+    "chart_source": "synthetic",
+    "active_lanes": [
+      "hihat",
+      "crash",
+      "snare",
+      "tom1",
+      "kick"
+    ]
+  },
+  "timing": {
+    "audio_offset_s": 0.0,
+    "pre_roll_s": 1.5,
+    "tempo_map": [
+      {
+        "time_s": 0.0,
+        "bpm": 120.0,
+        "time_signature": "4/4"
+      },
+      {
+        "time_s": 8.0,
+        "bpm": 100.0,
+        "time_signature": "3/4"
+      }
+    ]
+  },
+  "notes": [
+    {
+      "id": "n0001",
+      "time_s": 0.0,
+      "lane": "crash",
+      "source_instrument": "crash cymbals",
+      "note_type": "hit",
+      "velocity": 0.95,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0002",
+      "time_s": 0.0,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 0.92,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0003",
+      "time_s": 0.5,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.78,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0004",
+      "time_s": 1.0,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 0.85,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0005",
+      "time_s": 1.5,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.78,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0006",
+      "time_s": 2.0,
+      "lane": "hihat",
+      "source_instrument": "hi-hat",
+      "note_type": "hit",
+      "velocity": 0.65,
+      "confidence": 0.96
+    },
+    {
+      "id": "n0007",
+      "time_s": 2.0,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 0.88,
+      "confidence": 0.98
+    },
+    {
+      "id": "n0008",
+      "time_s": 2.5,
+      "lane": "hihat",
+      "source_instrument": "hi-hat",
+      "note_type": "hit",
+      "velocity": 0.65,
+      "confidence": 0.96
+    },
+    {
+      "id": "n0009",
+      "time_s": 2.5,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.82,
+      "confidence": 0.99
+    },
+    {
+      "id": "n0010",
+      "time_s": 3.0,
+      "lane": "hihat",
+      "source_instrument": "hi-hat",
+      "note_type": "hit",
+      "velocity": 0.65,
+      "confidence": 0.95
+    },
+    {
+      "id": "n0011",
+      "time_s": 3.0,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 0.88,
+      "confidence": 0.98
+    },
+    {
+      "id": "n0012",
+      "time_s": 3.5,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.75,
+      "confidence": 0.92
+    },
+    {
+      "id": "n0013",
+      "time_s": 3.75,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.72,
+      "confidence": 0.88
+    },
+    {
+      "id": "n0014",
+      "time_s": 4.0,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.8,
+      "confidence": 0.91
+    },
+    {
+      "id": "n0015",
+      "time_s": 4.25,
+      "lane": "tom1",
+      "source_instrument": "tom 1",
+      "note_type": "hit",
+      "velocity": 0.84,
+      "confidence": 0.79
+    },
+    {
+      "id": "n0016",
+      "time_s": 4.5,
+      "lane": "tom1",
+      "source_instrument": "tom 1",
+      "note_type": "hit",
+      "velocity": 0.86,
+      "confidence": null
+    },
+    {
+      "id": "n0017",
+      "time_s": 6.0,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "roll",
+      "duration_s": 1.5,
+      "velocity": 0.85,
+      "confidence": 0.85
+    },
+    {
+      "id": "n0018",
+      "time_s": 8.0,
+      "lane": "crash",
+      "source_instrument": "crash cymbals",
+      "note_type": "hit",
+      "velocity": 0.98,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0019",
+      "time_s": 8.0,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 0.95,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0020",
+      "time_s": 8.0,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.9,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0021",
+      "time_s": 9.2,
+      "lane": "hihat",
+      "source_instrument": "hi-hat",
+      "note_type": "hit",
+      "velocity": null,
+      "confidence": 0.9
+    },
+    {
+      "id": "n0022",
+      "time_s": 9.2,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 0.82,
+      "confidence": 0.95
+    },
+    {
+      "id": "n0023",
+      "time_s": 9.8,
+      "lane": "hihat",
+      "source_instrument": "hi-hat",
+      "note_type": "hit",
+      "velocity": null,
+      "confidence": 0.9
+    },
+    {
+      "id": "n0024",
+      "time_s": 9.8,
+      "lane": "snare",
+      "source_instrument": "snare drum",
+      "note_type": "hit",
+      "velocity": 0.8,
+      "confidence": 0.95
+    },
+    {
+      "id": "n0025",
+      "time_s": 11.0,
+      "lane": "crash",
+      "source_instrument": "crash cymbals",
+      "note_type": "hit",
+      "velocity": 1.0,
+      "confidence": 1.0
+    },
+    {
+      "id": "n0026",
+      "time_s": 11.0,
+      "lane": "kick",
+      "source_instrument": "concert bass drum",
+      "note_type": "hit",
+      "velocity": 1.0,
+      "confidence": 1.0
+    }
+  ]
+}
