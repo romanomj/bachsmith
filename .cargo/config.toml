@@ -1,0 +1,4 @@
+[env]
+# MSVC reports __cplusplus == 199711L unless /Zc:__cplusplus is passed, which triggers
+# an ambiguous std::make_unique polyfill in ssstretch's bridge.h.
+CXXFLAGS_x86_64_pc_windows_msvc = "/Zc:__cplusplus /std:c++14"

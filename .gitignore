@@ -33,4 +33,10 @@ data/
 # Songs and sheet music scans: local only (copyright + privacy)
 songs/*
 !songs/README.md
+scratch/
 *.pdf
+*.mov
+
+# Rust build artifacts
+target/
+*.pdb

@@ -1,0 +1,13 @@
+[package]
+name = "bachsmith-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bachsmith-core.workspace = true
+cpal.workspace = true
+symphonia.workspace = true
+rubato.workspace = true
+ssstretch.workspace = true
+thiserror.workspace = true
