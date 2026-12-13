@@ -13,10 +13,15 @@
 use bachsmith_core::LaneId;
 use bachsmith_gameplay::RenderSnapshot;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 
 use crate::fx::FxState;
 use crate::palette::{
     lane_hdr_rgb, lane_key_hint, lane_short_label, KickDisplayMode, LaneLayout, SheetDock,
+    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+};
+use crate::sheet_music::{
+    SHEET_BOTTOM_Y, SHEET_FOOTER_TOP_Y, SHEET_HEADER_BOTTOM_Y, SHEET_TOP_Y,
 };
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
@@ -198,9 +203,9 @@ impl HudDisplayState {
             .map(|c| format!("{} [{}]", lane_short_label(c.lane), lane_key_hint(c.lane)))
             .collect();
         if kick_mode == KickDisplayMode::GroundShockwave && layout.has_kick {
-            parts.push("KICK [SPC · SHOCKWAVE]".to_string());
+            parts.push("KICK [SPC | SHOCKWAVE]".to_string());
         }
-        parts.join("   ·   ")
+        parts.join("  |  ")
     }
 }
 
@@ -240,27 +245,37 @@ fn pill_node() -> Node {
 /// Spawn the 2026 glassmorphic neo-retro TV HUD, interactive track pills, and Study Tracks drawer.
 #[allow(deprecated)]
 pub fn setup_hud(mut commands: Commands) {
-    // 1. Top Floating Glassmorphic Arcade Bar
+    // 1 + 2. Unified Top Column Container (Glassmorphic Arcade Bar + Glowing Timeline Bar directly below — NEVER overlaps!)
     commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(14.0),
-                left: Val::Px(24.0),
-                right: Val::Px(24.0),
-                padding: UiRect::axes(Val::Px(18.0), Val::Px(10.0)),
-                border: UiRect::all(Val::Px(1.5)),
-                border_radius: BorderRadius::all(Val::Px(14.0)),
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(14.0),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.025, 0.038, 0.095, 0.88)),
-            BorderColor::all(Color::srgba(0.24, 0.62, 0.95, 0.40)),
-        ))
-        .with_children(|bar| {
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(12.0),
+            left: Val::Px(24.0),
+            right: Val::Px(24.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            row_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|top_stack| {
+            // 1. Top Floating Glassmorphic Arcade Bar
+            top_stack
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        padding: UiRect::axes(Val::Px(16.0), Val::Px(8.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        border_radius: BorderRadius::all(Val::Px(14.0)),
+                        flex_direction: FlexDirection::Row,
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(12.0),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.025, 0.038, 0.095, 0.88)),
+                    BorderColor::all(Color::srgba(0.24, 0.62, 0.95, 0.40)),
+                ))
+                .with_children(|bar| {
             // Left: Quick Prev/Next Song Arrows + Song Title
             bar.spawn(Node {
                 flex_direction: FlexDirection::Row,
@@ -291,9 +306,10 @@ pub fn setup_hud(mut commands: Commands) {
                 left.spawn((
                     Text::new("Bachsmith"),
                     TextFont {
-                        font_size: FontSize::Px(23.0),
+                        font_size: FontSize::Px(20.0),
                         ..default()
                     },
+                    TextLayout::no_wrap(),
                     TextColor(Color::srgb(0.95, 0.98, 1.0)),
                     HudTextSlot::Title,
                 ));
@@ -454,7 +470,7 @@ pub fn setup_hud(mut commands: Commands) {
             })
             .with_children(|right| {
                 right.spawn((
-                    Text::new("000000  ·  100.0%"),
+                    Text::new("000000  |  100.0%"),
                     TextFont {
                         font_size: FontSize::Px(23.0),
                         ..default()
@@ -480,46 +496,44 @@ pub fn setup_hud(mut commands: Commands) {
                         ));
                     });
             });
-        });
+                });
 
-    // 2. Sleek Glowing Song Timeline Bar with Bright Leading Pip
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(72.0),
-                left: Val::Px(36.0),
-                right: Val::Px(36.0),
-                height: Val::Px(5.0),
-                border_radius: BorderRadius::all(Val::Px(999.0)),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.12, 0.20, 0.36, 0.55)),
-        ))
-        .with_children(|track| {
-            track
+            // 2. Sleek Glowing Song Timeline Bar cleanly stacked BELOW the header bar (zero overlap!)
+            top_stack
                 .spawn((
                     Node {
-                        width: Val::Percent(0.0),
-                        height: Val::Percent(100.0),
+                        margin: UiRect::horizontal(Val::Px(12.0)),
+                        height: Val::Px(5.0),
                         border_radius: BorderRadius::all(Val::Px(999.0)),
-                        justify_content: JustifyContent::FlexEnd,
-                        align_items: AlignItems::Center,
                         ..default()
                     },
-                    BackgroundColor(Color::srgb(0.22, 0.92, 1.0)),
-                    ProgressBarFill,
+                    BackgroundColor(Color::srgba(0.12, 0.20, 0.36, 0.55)),
                 ))
-                .with_children(|fill| {
-                    fill.spawn((
-                        Node {
-                            width: Val::Px(10.0),
-                            height: Val::Px(10.0),
-                            border_radius: BorderRadius::all(Val::Px(999.0)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.95, 0.99, 1.0)),
-                    ));
+                .with_children(|track| {
+                    track
+                        .spawn((
+                            Node {
+                                width: Val::Percent(0.0),
+                                height: Val::Percent(100.0),
+                                border_radius: BorderRadius::all(Val::Px(999.0)),
+                                justify_content: JustifyContent::FlexEnd,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.22, 0.92, 1.0)),
+                            ProgressBarFill,
+                        ))
+                        .with_children(|fill| {
+                            fill.spawn((
+                                Node {
+                                    width: Val::Px(10.0),
+                                    height: Val::Px(10.0),
+                                    border_radius: BorderRadius::all(Val::Px(999.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgb(0.95, 0.99, 1.0)),
+                            ));
+                        });
                 });
         });
 
@@ -631,7 +645,7 @@ pub fn setup_hud(mut commands: Commands) {
         ))
         .with_children(|b| {
             b.spawn((
-                Text::new("LISTEN-ONLY MODE — Click any track below or press T to add drums back"),
+                Text::new("LISTEN-ONLY MODE - Click any track below or press T to add drums back"),
                 TextFont {
                     font_size: FontSize::Px(20.0),
                     ..default()
@@ -675,7 +689,7 @@ pub fn setup_hud(mut commands: Commands) {
                 })
                 .with_children(|hdr| {
                     hdr.spawn((
-                        Text::new("STUDY TRACKS — Toggle or Solo Imported Instruments"),
+                        Text::new("STUDY TRACKS - Toggle or Solo Imported Instruments"),
                         TextFont {
                             font_size: FontSize::Px(24.0),
                             ..default()
@@ -808,7 +822,7 @@ pub fn setup_hud(mut commands: Commands) {
                 })
                 .with_children(|ftr| {
                     ftr.spawn((
-                        Text::new("Up/Down: Select  ·  Space/Enter: Toggle  ·  S: Solo  ·  A: Enable All  ·  T/Esc: Close"),
+                        Text::new("Up/Down: Select | Space/Enter: Toggle | S: Solo | A: Enable All | T/Esc: Close"),
                         TextFont {
                             font_size: FontSize::Px(15.5),
                             ..default()
@@ -869,7 +883,7 @@ pub fn setup_hud(mut commands: Commands) {
             ));
             panel.spawn((
                 Text::new(
-                    "P / Esc: Resume   ·   T: Study Tracks   ·   R: Restart   ·   Left/Right: Song   ·   O: Audio Out",
+                    "P / Esc: Resume  |  T: Study Tracks  |  R: Restart  |  Left/Right: Song  |  O: Audio Out",
                 ),
                 TextFont {
                     font_size: FontSize::Px(20.0),
@@ -975,7 +989,7 @@ pub fn setup_hud(mut commands: Commands) {
                         .with_children(|pill| {
                             pill.spawn((
                                 Text::new(format!(
-                                    "● {} [{}]",
+                                    "[*] {} [{}]",
                                     lane_short_label(lane),
                                     lane_key_hint(lane)
                                 )),
@@ -1022,7 +1036,7 @@ pub fn setup_hud(mut commands: Commands) {
             // Compact global controls hint line
             footer.spawn((
                 Text::new(
-                    "Click Track Pill: Toggle (Shift+Click: Solo)  ·  T: Tracks  ·  N: Sheet Music (Shift+N: Flip)  ·  1-9 / Left-Right: Song  ·  G: Kick  ·  -/+: Speed  ·  O: Audio  ·  B: Demo  ·  R: Restart  ·  P: Pause  ·  F11: Fullscreen",
+                    "Click Track Pill: Toggle (Shift+Click: Solo) | T: Tracks | N: Sheet Music (Shift+N: Flip) | 1-9 / Left-Right: Song | G: Kick | -/+: Speed | O: Audio | B: Demo | R: Restart | P: Pause | F11: Fullscreen",
                 ),
                 TextFont {
                     font_size: FontSize::Px(13.0),
@@ -1032,7 +1046,7 @@ pub fn setup_hud(mut commands: Commands) {
             ));
         });
 
-    // 10. Docked Sheet Music QA Panel Header & Staff Legend Footer (positioned cleanly over the panel masks)
+    // 10. Docked Sheet Music QA Panel Header & Staff Legend Footer (aspect-locked & overflow-clipped!)
     commands
         .spawn((
             Node {
@@ -1041,7 +1055,8 @@ pub fn setup_hud(mut commands: Commands) {
                 left: Val::Percent(68.125),
                 width: Val::Percent(30.625),
                 height: Val::Percent(5.0),
-                padding: UiRect::axes(Val::Px(14.0), Val::Px(4.0)),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(3.0)),
+                overflow: Overflow::clip(),
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
@@ -1052,9 +1067,9 @@ pub fn setup_hud(mut commands: Commands) {
         ))
         .with_children(|hdr| {
             hdr.spawn((
-                Text::new("SHEET MUSIC QA  ·  M1  ·  65 BPM"),
+                Text::new("SHEET QA | M1 | 65 BPM"),
                 TextFont {
-                    font_size: FontSize::Px(15.5),
+                    font_size: FontSize::Px(14.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.62, 0.95, 1.0)),
@@ -1072,7 +1087,7 @@ pub fn setup_hud(mut commands: Commands) {
                     Interaction::None,
                     bevy::ui::FocusPolicy::Block,
                     Node {
-                        padding: UiRect::axes(Val::Px(9.0), Val::Px(3.0)),
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
                         border: UiRect::all(Val::Px(1.0)),
                         border_radius: BorderRadius::all(Val::Px(999.0)),
                         align_items: AlignItems::Center,
@@ -1085,9 +1100,9 @@ pub fn setup_hud(mut commands: Commands) {
                 ))
                 .with_children(|b| {
                     b.spawn((
-                        Text::new("◀ LEFT"),
+                        Text::new("< LEFT"),
                         TextFont {
-                            font_size: FontSize::Px(13.0),
+                            font_size: FontSize::Px(12.5),
                             ..default()
                         },
                         TextColor(Color::srgb(0.84, 0.96, 1.0)),
@@ -1099,7 +1114,7 @@ pub fn setup_hud(mut commands: Commands) {
                     Interaction::None,
                     bevy::ui::FocusPolicy::Block,
                     Node {
-                        padding: UiRect::axes(Val::Px(9.0), Val::Px(3.0)),
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
                         border: UiRect::all(Val::Px(1.0)),
                         border_radius: BorderRadius::all(Val::Px(999.0)),
                         align_items: AlignItems::Center,
@@ -1114,7 +1129,7 @@ pub fn setup_hud(mut commands: Commands) {
                     b.spawn((
                         Text::new("HIDE"),
                         TextFont {
-                            font_size: FontSize::Px(13.0),
+                            font_size: FontSize::Px(12.5),
                             ..default()
                         },
                         TextColor(Color::srgb(0.98, 0.82, 0.92)),
@@ -1131,7 +1146,8 @@ pub fn setup_hud(mut commands: Commands) {
                 left: Val::Percent(68.125),
                 width: Val::Percent(30.625),
                 height: Val::Percent(5.75),
-                padding: UiRect::axes(Val::Px(14.0), Val::Px(4.0)),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(3.0)),
+                overflow: Overflow::clip(),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
@@ -1143,21 +1159,21 @@ pub fn setup_hud(mut commands: Commands) {
         ))
         .with_children(|ftr| {
             ftr.spawn((
-                Text::new("● TOM 1 (Sp4)  ·  ● TOM 2 (L4)  ·  ● KICK (Sp1)"),
+                Text::new("X TAMB (HI-HAT) | O BELLS (RIDE)"),
                 TextFont {
-                    font_size: FontSize::Px(13.5),
+                    font_size: FontSize::Px(12.5),
                     ..default()
                 },
                 TextColor(Color::srgb(0.86, 0.92, 1.0)),
                 HudTextSlot::SheetLegend,
             ));
             ftr.spawn((
-                Text::new("× = Cymbal   ·   ● = Drum   ·   Green Halo = Hit   ·   Red Ring = Miss"),
+                Text::new("X=Cymbal | O=Drum | Green=Hit | Red=Miss"),
                 TextFont {
-                    font_size: FontSize::Px(12.0),
+                    font_size: FontSize::Px(11.5),
                     ..default()
                 },
-                TextColor(Color::srgb(0.58, 0.70, 0.84)),
+                TextColor(Color::srgb(0.62, 0.74, 0.88)),
             ));
         });
 }
@@ -1225,8 +1241,8 @@ pub fn update_hud(
             }
             HudTextSlot::SheetFlipLabel => {
                 *text = Text::new(match hud_state.sheet_dock {
-                    SheetDock::Right => "◀ LEFT",
-                    SheetDock::Left => "RIGHT ▶",
+                    SheetDock::Right => "< LEFT",
+                    SheetDock::Left => "RIGHT >",
                     SheetDock::Hidden => "SHOW",
                 });
             }
@@ -1243,7 +1259,7 @@ pub fn update_hud(
             }
             HudTextSlot::Score => {
                 *text = Text::new(format!(
-                    "{:06}  ·  {:5.1}%",
+                    "{:06}  |  {:5.1}%",
                     score.total_points,
                     score.progress_percent(),
                 ));
@@ -1308,14 +1324,14 @@ pub fn update_hud(
                 if snapshot.song_finished {
                     let replay_hint = match hud_state.auto_replay_remaining_s {
                         Some(rem) if hud_state.demo_bot_enabled => format!(
-                            "Demo Bot replaying in {:.1}s  —  Hit ANY pad to play live, or press R to Replay",
+                            "Demo Bot replaying in {:.1}s - Hit ANY pad to play live, or press R to Replay",
                             rem.max(0.0)
                         ),
-                        _ => "Press R or hit SNARE to Replay   ·   Left/Right or 1-9 to Switch Song"
+                        _ => "Press R or hit SNARE to Replay  |  Left/Right or 1-9 to Switch Song"
                             .to_string(),
                     };
                     *text = Text::new(format!(
-                        "{}  ({:.2}x Speed  ·  {})\n\nScore: {:06}   ·   Progress: {:.1}%   ·   Best Streak: x{}\n\nPerfect: {}   ·   Great: {}   ·   Good: {}   ·   OK: {}   ·   Saved: {}   ·   Missed: {}\n\n{}",
+                        "{}  ({:.2}x Speed | {})\n\nScore: {:06}  |  Progress: {:.1}%  |  Best Streak: x{}\n\nPerfect: {}  |  Great: {}  |  Good: {}  |  OK: {}  |  Saved: {}  |  Missed: {}\n\n{}",
                         snapshot.hud.song_title,
                         snapshot.playback_rate,
                         hud_state.format_tracks_pill(),
@@ -1477,13 +1493,13 @@ pub fn update_track_controls_ui(
         let enabled = hud_state.enabled_lanes[pill_text.0.as_index()];
         if enabled {
             *text = Text::new(format!(
-                "● {} [{}]",
+                "[*] {} [{}]",
                 lane_short_label(pill_text.0),
                 lane_key_hint(pill_text.0)
             ));
             *color = TextColor(lane_ui_color(pill_text.0, 1.0));
         } else {
-            *text = Text::new(format!("○ {} · OFF", lane_short_label(pill_text.0)));
+            *text = Text::new(format!("[ ] {} OFF", lane_short_label(pill_text.0)));
             *color = TextColor(Color::srgba(0.54, 0.58, 0.68, 0.85));
         }
     }
@@ -1524,9 +1540,9 @@ pub fn update_track_controls_ui(
         let focused = focused_lane == Some(label.0);
         let enabled = hud_state.enabled_lanes[label.0.as_index()];
         let count = hud_state.imported_lane_note_counts[label.0.as_index()];
-        let prefix = if focused { "▸ " } else { "  " };
+        let prefix = if focused { "> " } else { "  " };
         *text = Text::new(format!(
-            "{prefix}{} [{}]  —  {} notes",
+            "{prefix}{} [{}]  -  {} notes",
             lane_short_label(label.0),
             lane_key_hint(label.0),
             count
@@ -1567,25 +1583,58 @@ pub fn update_track_controls_ui(
     }
 }
 
-/// Keep the docked Sheet Music header & legend footer aligned with `SheetDock` (`Right`/`Left`/`Hidden`).
+/// Keep the docked Sheet Music header & legend footer locked pixel-perfect to the vector sheet bezel
+/// across ANY window size or monitor aspect ratio (`AutoMin(1920, 1080)` projection math).
 #[allow(clippy::type_complexity)]
 pub fn update_sheet_chrome_ui(
     hud_state: Res<HudDisplayState>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut header_q: Query<(&mut Node, &mut Visibility), (With<SheetHeaderBar>, Without<SheetFooterBar>)>,
     mut footer_q: Query<(&mut Node, &mut Visibility), (With<SheetFooterBar>, Without<SheetHeaderBar>)>,
 ) {
-    let (vis, left_pct) = match hud_state.sheet_dock {
-        SheetDock::Right => (Visibility::Visible, 68.125),
-        SheetDock::Left => (Visibility::Visible, 1.25),
-        SheetDock::Hidden => (Visibility::Hidden, 68.125),
+    let Some((left_x, right_x)) = hud_state.sheet_dock.panel_x_bounds() else {
+        for (_, mut v) in &mut header_q {
+            *v = Visibility::Hidden;
+        }
+        for (_, mut v) in &mut footer_q {
+            *v = Visibility::Hidden;
+        }
+        return;
     };
+
+    let (win_w, win_h) = windows
+        .iter()
+        .next()
+        .map(|w| (w.width().max(1.0), w.height().max(1.0)))
+        .unwrap_or((VIRTUAL_WIDTH, VIRTUAL_HEIGHT));
+    let aspect = win_w / win_h;
+    let min_aspect = VIRTUAL_WIDTH / VIRTUAL_HEIGHT;
+    let (vis_w, vis_h) = if aspect >= min_aspect {
+        (VIRTUAL_HEIGHT * aspect, VIRTUAL_HEIGHT)
+    } else {
+        (VIRTUAL_WIDTH, VIRTUAL_WIDTH / aspect)
+    };
+
+    let left_pct = ((left_x / vis_w) + 0.5) * 100.0;
+    let width_pct = ((right_x - left_x) / vis_w) * 100.0;
+    let hdr_top_pct = (0.5 - (SHEET_TOP_Y / vis_h)) * 100.0;
+    let hdr_h_pct = ((SHEET_TOP_Y - SHEET_HEADER_BOTTOM_Y) / vis_h) * 100.0;
+    let ftr_bot_pct = (0.5 + (SHEET_BOTTOM_Y / vis_h)) * 100.0;
+    let ftr_h_pct = ((SHEET_FOOTER_TOP_Y - SHEET_BOTTOM_Y) / vis_h) * 100.0;
+
     for (mut node, mut v) in &mut header_q {
-        *v = vis;
+        *v = Visibility::Visible;
         node.left = Val::Percent(left_pct);
+        node.width = Val::Percent(width_pct);
+        node.top = Val::Percent(hdr_top_pct);
+        node.height = Val::Percent(hdr_h_pct);
     }
     for (mut node, mut v) in &mut footer_q {
-        *v = vis;
+        *v = Visibility::Visible;
         node.left = Val::Percent(left_pct);
+        node.width = Val::Percent(width_pct);
+        node.bottom = Val::Percent(ftr_bot_pct);
+        node.height = Val::Percent(ftr_h_pct);
     }
 }
 

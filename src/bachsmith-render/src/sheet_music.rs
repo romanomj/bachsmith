@@ -15,11 +15,12 @@ use bevy_vector_shapes::prelude::*;
 use crate::palette::{lane_hdr_rgb, SheetDock};
 
 /// Vertical bounds of the docked sheet music panel on the 1920x1080 virtual canvas.
-/// Leaves clean vertical breathing room below the top HUD timeline and above the bottom Track Pills bar.
-pub const SHEET_TOP_Y: f32 = 406.0;
-pub const SHEET_BOTTOM_Y: f32 = -434.0;
-pub const SHEET_HEADER_BOTTOM_Y: f32 = 352.0;
-pub const SHEET_FOOTER_TOP_Y: f32 = -372.0;
+/// Matches the top architectural baseline of the Space Invaders cabinet (`SPAWN_Y + 18 = 403`)
+/// while staying cleanly above the bottom Track Pills bar.
+pub const SHEET_TOP_Y: f32 = 403.0;
+pub const SHEET_BOTTOM_Y: f32 = -442.0;
+pub const SHEET_HEADER_BOTTOM_Y: f32 = 349.0;
+pub const SHEET_FOOTER_TOP_Y: f32 = -382.0;
 
 /// Distance between adjacent staff lines (4 gaps = 46 px bold readable staff height).
 const STAFF_LINE_GAP: f32 = 11.5;
@@ -33,6 +34,11 @@ const FOCUS_SYSTEM_Y: f32 = 128.0;
 
 /// Number of measures engraved side-by-side per horizontal staff system.
 const MEASURES_PER_SYSTEM: usize = 2;
+
+/// Fractional beat offset of Beat 1 past the left barline (`0.35` beats).
+/// Guarantees Beat 4 (`3.35/4`) to Next Measure Beat 1 (`4.35/4`) spans EXACTLY `1.000` beat width
+/// with zero barline teleport!
+const BEAT_LEAD_IN: f32 = 0.35;
 
 /// Standard PAS / concert percussion 5-line staff position in half-steps above bottom line (`0`).
 ///
@@ -616,16 +622,20 @@ impl SheetScore {
         for (idx, m) in self.measures.iter().enumerate() {
             if song_time_s < m.end_s || idx + 1 == self.measures.len() {
                 let frac = if m.has_fermata_hold {
-                    // Sweep beats 1..3 in true tempo, then hold visibly right over Beat 4's fermata rest (`0.75`)
+                    // Sweep beats 1..3 in true tempo, then hold gently over Beat 4's fermata rest
+                    // and reach `1.0` smoothly right at `m.end_s` (zero vertical scroll jump!).
                     let nom_dur = (m.nominal_end_s - m.start_s).max(1e-4);
                     let raw = (song_time_s - m.start_s) / nom_dur;
-                    if raw <= 0.76 {
-                        raw.clamp(0.0, 0.76) as f32
+                    if raw <= 0.75 {
+                        raw.clamp(0.0, 0.75) as f32
                     } else {
-                        let hold_span = (m.end_s - (m.start_s + 0.76 * nom_dur)).max(1e-4);
-                        let hold_t = ((song_time_s - (m.start_s + 0.76 * nom_dur)) / hold_span)
-                            .clamp(0.0, 1.0);
-                        (0.76 + 0.14 * hold_t) as f32
+                        let hold_start = m.start_s + 0.75 * nom_dur;
+                        let hold_span = (m.end_s - hold_start).max(1e-4);
+                        let u = ((song_time_s - hold_start) / hold_span).clamp(0.0, 1.0);
+                        // Smooth cubic ease-in toward the end of the hold so the playhead lingers
+                        // visibly on Beat 4's fermata rest, then glides smoothly into M11 Beat 1
+                        let eased = u * u * (3.0 - 2.0 * u);
+                        (0.75 + 0.25 * eased) as f32
                     }
                 } else {
                     let dur = (m.end_s - m.start_s).max(1e-4);
@@ -785,24 +795,69 @@ fn draw_line_z(
 }
 
 /// Render the docked, scrolling 2026 Neo-Retro Studio Sheet Music QA panel.
+///
+/// `camera_y_offset` counter-offsets Space Invaders camera kick so the sheet stays rock-steady
+/// and pixel-locked to its Bevy UI header/footer chrome during drum hits.
 pub fn render_sheet_music_panel(
     painter: &mut ShapePainter,
     score: &SheetScore,
     note_statuses: &[NoteStatus],
     song_time_s: f64,
     dock: SheetDock,
+    camera_y_offset: f32,
     elapsed_s: f32,
 ) {
     let Some((left_x, right_x)) = dock.panel_x_bounds() else {
         return;
     };
 
+    let top_y = SHEET_TOP_Y + camera_y_offset;
+    let bot_y = SHEET_BOTTOM_Y + camera_y_offset;
+    let hdr_bot_y = SHEET_HEADER_BOTTOM_Y + camera_y_offset;
+    let ftr_top_y = SHEET_FOOTER_TOP_Y + camera_y_offset;
+    let focus_y = FOCUS_SYSTEM_Y + camera_y_offset;
+
     let width = right_x - left_x;
     let cx = (left_x + right_x) * 0.5;
-    let total_h = SHEET_TOP_Y - SHEET_BOTTOM_Y;
-    let total_cy = (SHEET_TOP_Y + SHEET_BOTTOM_Y) * 0.5;
-    let view_h = SHEET_HEADER_BOTTOM_Y - SHEET_FOOTER_TOP_Y;
-    let view_cy = (SHEET_HEADER_BOTTOM_Y + SHEET_FOOTER_TOP_Y) * 0.5;
+    let total_h = top_y - bot_y;
+    let total_cy = (top_y + bot_y) * 0.5;
+    let view_h = hdr_bot_y - ftr_top_y;
+    let view_cy = (hdr_bot_y + ftr_top_y) * 0.5;
+
+    // 0. Clear Architectural Split-Screen Vertical Divider between Left & Right sides!
+    if let Some(div_x) = dock.divider_x() {
+        // Subtle dark smoked-glass vertical divider band
+        painter.reset();
+        painter.hollow = false;
+        painter.set_translation(Vec3::new(div_x, total_cy, 24.0));
+        painter.set_color(Color::linear_rgba(0.015, 0.025, 0.055, 0.85));
+        painter.rect(Vec2::new(14.0, total_h));
+
+        // Crisp luminous cyan-indigo center rail + outer hairline pinstripes
+        draw_line_z(
+            painter,
+            div_x,
+            bot_y + 16.0,
+            div_x,
+            top_y - 16.0,
+            24.5,
+            2.4,
+            Color::linear_rgba(0.24, 0.72, 0.98, 0.78),
+        );
+        let side_col = Color::linear_rgba(0.14, 0.34, 0.56, 0.45);
+        draw_line_z(painter, div_x - 7.0, bot_y + 24.0, div_x - 7.0, top_y - 24.0, 24.3, 1.1, side_col);
+        draw_line_z(painter, div_x + 7.0, bot_y + 24.0, div_x + 7.0, top_y - 24.0, 24.3, 1.1, side_col);
+
+        // Sculpted diamond anchor pips at top, center, and bottom of divider
+        for py in [top_y - 10.0, total_cy, bot_y + 10.0] {
+            painter.reset();
+            painter.hollow = false;
+            painter.set_translation(Vec3::new(div_x, py, 24.8));
+            painter.set_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
+            painter.set_color(Color::linear_rgba(0.32, 0.88, 1.0, 0.92));
+            painter.rect(Vec2::new(9.5, 9.5));
+        }
+    }
 
     // 1. Sleek outer cabinet shadow & glassmorphic obsidian bezel
     painter.reset();
@@ -818,22 +873,21 @@ pub fn render_sheet_music_panel(
     painter.set_color(Color::linear_rgba(0.56, 0.54, 0.49, 0.98));
     painter.rect(Vec2::new(width - 14.0, view_h));
 
-    // Subtle paper grain / focus band highlight at FOCUS_SYSTEM_Y
+    // Continuous smooth scroll position (`active_m_f` is C0 continuous across every measure & fermata!)
     let (active_m_idx, active_m_prog) = score.locate_time(song_time_s);
     let active_sys = active_m_idx / MEASURES_PER_SYSTEM;
     let active_m_f = active_m_idx as f32 + active_m_prog;
     let scroll_sys = (active_m_f / (MEASURES_PER_SYSTEM as f32)).max(0.0);
 
-    // Highlight the active system band smoothly
-    let active_sys_y = FOCUS_SYSTEM_Y + (scroll_sys - active_sys as f32) * SYSTEM_SPACING;
-    if active_sys_y > SHEET_FOOTER_TOP_Y - 30.0 && active_sys_y < SHEET_HEADER_BOTTOM_Y + 30.0 {
-        let band_top = (active_sys_y + 72.0).min(SHEET_HEADER_BOTTOM_Y);
-        let band_bot = (active_sys_y - 54.0).max(SHEET_FOOTER_TOP_Y);
+    // Stationary subtle "PLAY ZONE" focus spotlight (systems glide smoothly through it — ZERO 162 px snap!)
+    {
+        let band_top = (focus_y + 115.0).min(hdr_bot_y);
+        let band_bot = (focus_y - 46.0).max(ftr_top_y);
         if band_top > band_bot {
             painter.reset();
             painter.hollow = false;
             painter.set_translation(Vec3::new(cx, (band_top + band_bot) * 0.5, 26.5));
-            painter.set_color(Color::linear_rgba(0.46, 0.56, 0.60, 0.34));
+            painter.set_color(Color::linear_rgba(0.46, 0.56, 0.60, 0.24));
             painter.rect(Vec2::new(width - 18.0, band_top - band_bot));
         }
     }
@@ -847,16 +901,15 @@ pub fn render_sheet_music_panel(
     let meas_w = (staff_right - content_left) / (MEASURES_PER_SYSTEM as f32);
 
     for sys_idx in 0..total_systems {
-        let sys_center_y = FOCUS_SYSTEM_Y + (scroll_sys - sys_idx as f32) * SYSTEM_SPACING;
+        let sys_center_y = focus_y + (scroll_sys - sys_idx as f32) * SYSTEM_SPACING;
         // Skip systems completely outside the masked scroll viewport
-        if sys_center_y < SHEET_FOOTER_TOP_Y - 72.0 || sys_center_y > SHEET_HEADER_BOTTOM_Y + 72.0
-        {
+        if sys_center_y < ftr_top_y - 72.0 || sys_center_y > hdr_bot_y + 72.0 {
             continue;
         }
 
         // Smooth edge alpha fade as measures enter from bottom or exit at top
-        let dist_top = SHEET_HEADER_BOTTOM_Y - sys_center_y;
-        let dist_bot = sys_center_y - SHEET_FOOTER_TOP_Y;
+        let dist_top = hdr_bot_y - sys_center_y;
+        let dist_bot = sys_center_y - ftr_top_y;
         let fade_top = ((dist_top + 18.0) / 52.0).clamp(0.0, 1.0);
         let fade_bot = ((dist_bot + 18.0) / 52.0).clamp(0.0, 1.0);
         let sys_alpha = (fade_top * fade_bot).clamp(0.0, 1.0);
@@ -964,7 +1017,7 @@ pub fn render_sheet_music_panel(
             }
 
             // Optional time signature (`4/4`, `3/4`, etc.)
-            let mut notes_left = m_left + 16.0;
+            let mut notes_left = m_left;
             if m.show_time_sig {
                 let ts_x = m_left + 8.0;
                 draw_vector_text(
@@ -987,17 +1040,22 @@ pub fn render_sheet_music_panel(
                     ink,
                     28.2,
                 );
-                notes_left = m_left + 34.0;
+                notes_left = m_left + 26.0;
             }
-            let notes_right = m_right - 14.0;
+            let notes_right = m_right;
             let notes_span = (notes_right - notes_left).max(40.0);
+            let beats_f = m.beats_per_measure.max(1.0) as f32;
+            // Equidistant beat-to-X mapping: Beat 1 sits at +0.35 beats inside barline,
+            // so Beat 4 -> next-measure Beat 1 spans EXACTLY 1.000 beat width!
+            let beat_to_x =
+                |beat: f64| -> f32 { notes_left + ((beat as f32 + BEAT_LEAD_IN) / beats_f) * notes_span };
 
             // Subtle vertical beat subdivision hairlines inside the active system for crisp QA inspection
             if is_active_measure || is_active_sys {
                 let beat_count = m.beats_per_measure.ceil() as usize;
                 let beat_col = Color::linear_rgba(0.08, 0.22, 0.30, 0.24 * sys_alpha);
                 for b in 1..beat_count {
-                    let bx = notes_left + ((b as f32) / (m.beats_per_measure as f32)) * notes_span;
+                    let bx = beat_to_x(b as f64);
                     draw_line_z(
                         painter,
                         bx,
@@ -1069,9 +1127,11 @@ pub fn render_sheet_music_panel(
 
             // Draw engraved rests (+ authentic vector fermata `𝄐` over the final rest on fermata bars!)
             for (ri, rest) in m.rests.iter().enumerate() {
-                let rx = notes_left
-                    + ((rest.beat_in_measure / m.beats_per_measure) as f32).clamp(0.0, 1.0)
-                        * notes_span;
+                let rx = if rest.kind == RestKind::Whole {
+                    notes_left + 0.5 * notes_span
+                } else {
+                    beat_to_x(rest.beat_in_measure).clamp(notes_left + 10.0, notes_right - 10.0)
+                };
                 draw_rest(painter, rest.kind, rx, staff_bottom_y, ink);
                 if m.has_fermata_hold && ri + 1 == m.rests.len() {
                     let fy = staff_top_y + 16.0;
@@ -1093,9 +1153,7 @@ pub fn render_sheet_music_panel(
             let mut chord_beamed = vec![false; m.chords.len()];
 
             for chord in &m.chords {
-                let cx_note = notes_left
-                    + ((chord.beat_in_measure / m.beats_per_measure) as f32).clamp(0.0, 0.99)
-                        * notes_span;
+                let cx_note = beat_to_x(chord.beat_in_measure).clamp(notes_left + 10.0, notes_right - 10.0);
                 chord_xs.push(cx_note);
                 if chord.is_stem_down() {
                     let min_p = chord.min_staff_pos();
@@ -1411,11 +1469,11 @@ pub fn render_sheet_music_panel(
                 }
             }
 
-            // Live sweeping vertical Playhead Cursor inside the active measure!
-            if is_active_measure {
-                let clamped_p = active_m_prog.clamp(0.0, 1.0);
-                let px = notes_left + clamped_p * notes_span;
-                // Glowing cyan-electric cursor beam
+            // Continuous cross-barline Playhead Cursor (zero jump between measures or line wraps!)
+            let draw_playhead = |painter: &mut ShapePainter, px: f32, alpha: f32| {
+                if alpha <= 0.02 {
+                    return;
+                }
                 draw_line_z(
                     painter,
                     px,
@@ -1424,31 +1482,61 @@ pub fn render_sheet_music_panel(
                     staff_top_y + 34.0,
                     31.0,
                     3.2,
-                    Color::linear_rgba(0.04, 0.68, 0.88, 0.96),
+                    Color::linear_rgba(0.04, 0.68, 0.88, 0.96 * alpha * sys_alpha),
                 );
-                // Top diamond indicator head on playhead
                 painter.reset();
                 painter.hollow = false;
                 painter.set_translation(Vec3::new(px, staff_top_y + 36.0, 31.2));
                 painter.set_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
-                painter.set_color(Color::linear_rgba(0.08, 0.82, 0.98, 0.98));
+                painter.set_color(Color::linear_rgba(0.08, 0.82, 0.98, 0.98 * alpha * sys_alpha));
                 painter.rect(Vec2::new(8.0, 8.0));
+            };
+
+            if is_active_measure {
+                let beat_pos = active_m_prog * beats_f;
+                let raw_px = notes_left + ((beat_pos + BEAT_LEAD_IN) / beats_f) * notes_span;
+                let has_right_neighbor = slot + 1 < MEASURES_PER_SYSTEM && m_idx + 1 < score.measures.len();
+                if active_m_prog < 0.0 {
+                    // Smooth pre-roll lead-in toward M1 Beat 1
+                    let lead_alpha = (1.0 + active_m_prog * 2.5).clamp(0.0, 1.0);
+                    let px = raw_px.clamp(notes_left, notes_right);
+                    draw_playhead(painter, px, lead_alpha);
+                } else if has_right_neighbor {
+                    // Smoothly glides RIGHT THROUGH the center barline into the next measure's Beat 1!
+                    draw_playhead(painter, raw_px.min(staff_right), 1.0);
+                } else if raw_px <= m_right {
+                    draw_playhead(painter, raw_px, 1.0);
+                } else {
+                    // End-of-system cross-fade out over final 0.35 beats while next system fades in!
+                    let overshoot = ((raw_px - m_right) / ((BEAT_LEAD_IN / beats_f) * notes_span))
+                        .clamp(0.0, 1.0);
+                    draw_playhead(painter, m_right, 1.0 - overshoot);
+                }
+            } else if slot == 0 && m_idx == active_m_idx + 1 && active_m_prog > 0.0 {
+                // Smooth incoming lead-in playhead on the next line's Beat 1 during line wrap!
+                let prev_beats = score.measures[active_m_idx].beats_per_measure.max(1.0) as f32;
+                let prev_remaining_beats = (1.0 - active_m_prog) * prev_beats;
+                if prev_remaining_beats <= BEAT_LEAD_IN {
+                    let t = (1.0 - prev_remaining_beats / BEAT_LEAD_IN).clamp(0.0, 1.0);
+                    let px = notes_left + ((t * BEAT_LEAD_IN) / beats_f) * notes_span;
+                    draw_playhead(painter, px, t);
+                }
             }
         }
     }
 
     // 4. Opaque Top Header Mask & Bottom Legend Mask (z = 35) so scrolling measures clip razor-clean!
-    let hdr_h = SHEET_TOP_Y - SHEET_HEADER_BOTTOM_Y;
+    let hdr_h = top_y - hdr_bot_y;
     painter.reset();
     painter.hollow = false;
-    painter.set_translation(Vec3::new(cx, SHEET_HEADER_BOTTOM_Y + hdr_h * 0.5, 35.0));
+    painter.set_translation(Vec3::new(cx, hdr_bot_y + hdr_h * 0.5, 35.0));
     painter.set_color(Color::linear_rgba(0.012, 0.018, 0.042, 0.99));
     painter.rect(Vec2::new(width, hdr_h));
 
-    let ftr_h = SHEET_FOOTER_TOP_Y - SHEET_BOTTOM_Y;
+    let ftr_h = ftr_top_y - bot_y;
     painter.reset();
     painter.hollow = false;
-    painter.set_translation(Vec3::new(cx, SHEET_BOTTOM_Y + ftr_h * 0.5, 35.0));
+    painter.set_translation(Vec3::new(cx, bot_y + ftr_h * 0.5, 35.0));
     painter.set_color(Color::linear_rgba(0.012, 0.018, 0.042, 0.99));
     painter.rect(Vec2::new(width, ftr_h));
 
@@ -1464,9 +1552,9 @@ pub fn render_sheet_music_panel(
     draw_line_z(
         painter,
         left_x + 4.0,
-        SHEET_HEADER_BOTTOM_Y,
+        hdr_bot_y,
         right_x - 4.0,
-        SHEET_HEADER_BOTTOM_Y,
+        hdr_bot_y,
         36.2,
         1.8,
         rail_col,
@@ -1474,9 +1562,9 @@ pub fn render_sheet_music_panel(
     draw_line_z(
         painter,
         left_x + 4.0,
-        SHEET_FOOTER_TOP_Y,
+        ftr_top_y,
         right_x - 4.0,
-        SHEET_FOOTER_TOP_Y,
+        ftr_top_y,
         36.2,
         1.8,
         rail_col,

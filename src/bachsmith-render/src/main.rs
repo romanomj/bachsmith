@@ -50,6 +50,10 @@ use crate::palette::{
 };
 use crate::sheet_music::{note_staff_pos, note_uses_x_head, SheetScore};
 
+/// Embedded 64x64 RGBA bytes of the Bachsmith 2026 neo-retro arcade app icon.
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+const APP_ICON_SIZE: u32 = 64;
+
 /// Embedded Roland TD-07KV zero-setup pad-to-lane mapping JSON.
 const TD07KV_MAPPING_JSON: &str =
     include_str!("../../../docs/interfaces/td07kv-default-mapping.json");
@@ -401,7 +405,7 @@ impl GameSession {
                         Some(SongBannerState {
                             title: title.clone(),
                             subtitle: format!(
-                                "[{}/{}]  ·  {track_count} Tracks Active  ·  {:.2}x",
+                                "[{}/{}]  |  {track_count} Tracks Active  |  {:.2}x",
                                 song_index + 1,
                                 library.len(),
                                 playback_rate
@@ -423,7 +427,7 @@ impl GameSession {
                     Some(SongBannerState {
                         title: title.clone(),
                         subtitle: format!(
-                            "[{}/{}]  ·  Preparing backing track ({track_count} tracks)...",
+                            "[{}/{}]  |  Preparing backing track ({track_count} tracks)...",
                             song_index + 1,
                             library.len()
                         ),
@@ -443,7 +447,7 @@ impl GameSession {
                     Some(SongBannerState {
                         title: title.clone(),
                         subtitle: format!(
-                            "[{}/{}]  ·  {track_count} Tracks Active (Synth Clock)",
+                            "[{}/{}]  |  {track_count} Tracks Active (Synth Clock)",
                             song_index + 1,
                             library.len()
                         ),
@@ -466,7 +470,7 @@ impl GameSession {
                 Some(SongBannerState {
                     title: title.clone(),
                     subtitle: format!(
-                        "[{}/{}]  ·  {track_count} Tracks Active (Synthetic Demo)",
+                        "[{}/{}]  |  {track_count} Tracks Active (Synthetic Demo)",
                         song_index + 1,
                         library.len()
                     ),
@@ -545,7 +549,7 @@ impl GameSession {
                         SongBannerState {
                             title,
                             subtitle: format!(
-                                "[{}/{}]  ·  {track_count} Tracks Active  ·  {:.2}x",
+                                "[{}/{}]  |  {track_count} Tracks Active  |  {:.2}x",
                                 index + 1,
                                 self.library.len(),
                                 playback_rate
@@ -570,7 +574,7 @@ impl GameSession {
                         SongBannerState {
                             title,
                             subtitle: format!(
-                                "[{}/{}]  ·  Preparing backing track ({track_count} tracks)...",
+                                "[{}/{}]  |  Preparing backing track ({track_count} tracks)...",
                                 index + 1,
                                 self.library.len()
                             ),
@@ -594,7 +598,7 @@ impl GameSession {
                         SongBannerState {
                             title,
                             subtitle: format!(
-                                "[{}/{}]  ·  {track_count} Tracks Active (Synth Clock)",
+                                "[{}/{}]  |  {track_count} Tracks Active (Synth Clock)",
                                 index + 1,
                                 self.library.len()
                             ),
@@ -620,7 +624,7 @@ impl GameSession {
                 SongBannerState {
                     title,
                     subtitle: format!(
-                        "[{}/{}]  ·  {track_count} Tracks Active (Synthetic Demo)",
+                        "[{}/{}]  |  {track_count} Tracks Active (Synthetic Demo)",
                         index + 1,
                         self.library.len()
                     ),
@@ -703,7 +707,8 @@ impl GameSession {
         let filtered = filter_chart_lanes(&self.base_chart, &self.enabled_lanes);
         self.gameplay =
             GameplayState::new(filtered, TimingConfig::default(), CalibrationOffsets::default());
-        self.layout = LaneLayout::compute(&self.gameplay.active_lanes, self.kick_mode);
+        self.layout =
+            LaneLayout::compute_for_dock(&self.gameplay.active_lanes, self.kick_mode, self.sheet_dock);
         self.demo_bot.rebuild_for_chart(&self.gameplay.chart);
 
         let playback_rate = self.target_playback_rate;
@@ -831,6 +836,7 @@ fn main() {
         .add_systems(
             Update,
             (
+                set_window_icon,
                 handle_ui_buttons,
                 handle_control_inputs,
                 step_simulation,
@@ -842,6 +848,40 @@ fn main() {
                 .chain(),
         )
         .run();
+}
+
+/// Apply the embedded Bachsmith neon arcade icon to the OS window titlebar & Windows taskbar.
+///
+/// Takes `NonSendMarker` so Bevy ALWAYS runs this on the main UI thread where `WINIT_WINDOWS` lives!
+fn set_window_icon(
+    mut applied: Local<bool>,
+    _main_thread: bevy::ecs::system::NonSendMarker,
+) {
+    if *applied {
+        return;
+    }
+    let Ok(icon) = winit::window::Icon::from_rgba(
+        APP_ICON_RGBA.to_vec(),
+        APP_ICON_SIZE,
+        APP_ICON_SIZE,
+    ) else {
+        *applied = true;
+        return;
+    };
+    bevy::winit::WINIT_WINDOWS.with_borrow(|winit_windows| {
+        if !winit_windows.windows.is_empty() {
+            for window in winit_windows.windows.values() {
+                window.set_window_icon(Some(icon.clone()));
+                #[cfg(target_os = "windows")]
+                {
+                    use winit::platform::windows::WindowExtWindows;
+                    window.set_taskbar_icon(Some(icon.clone()));
+                }
+            }
+            *applied = true;
+            eprintln!("bachsmith-render: applied custom Bachsmith window & taskbar icon");
+        }
+    });
 }
 
 /// Spawn the canonical Bevy 0.20 HDR 2026 Neo-Retro Arcade 2D camera (`Msaa::Off` + `AcesFitted` + crisp `Bloom`).
@@ -1090,7 +1130,7 @@ fn step_simulation(
                 s.song_banner = Some(SongBannerState {
                     title,
                     subtitle: format!(
-                        "[{}/{}]  ·  {enabled_cnt}/{total_cnt} Tracks Active  ·  {:.2}x",
+                        "[{}/{}]  |  {enabled_cnt}/{total_cnt} Tracks Active  |  {:.2}x",
                         s.song_index + 1,
                         s.library.len(),
                         s.target_playback_rate
@@ -1348,7 +1388,7 @@ fn step_simulation(
             format!("M{}/{}", m.number, session.sheet_score.measures.len())
         };
         hud_state.sheet_measure_label = format!(
-            "SHEET QA  ·  {m_lbl}  ·  {} BPM  ·  {}/{}",
+            "SHEET QA | {m_lbl} | {} BPM | {}/{}",
             m.bpm.round() as u32,
             m.time_sig_num,
             m.time_sig_den
@@ -1362,16 +1402,16 @@ fn step_simulation(
 
 fn format_input_status(state: &MidiConnectionState, demo_bot_enabled: bool) -> String {
     match (state, demo_bot_enabled) {
-        (MidiConnectionState::Connected { .. }, true) => "DEMO · TD-07 Ready".to_string(),
+        (MidiConnectionState::Connected { .. }, true) => "DEMO | TD-07 Ready".to_string(),
         (MidiConnectionState::Connected { port_name, .. }, false) => {
             if port_name.to_ascii_lowercase().contains("td-07") {
-                "LIVE · TD-07".to_string()
+                "LIVE | TD-07".to_string()
             } else {
-                format!("LIVE · {port_name}")
+                format!("LIVE | {port_name}")
             }
         }
         (_, true) => "DEMO BOT".to_string(),
-        (_, false) => "LIVE · Keyboard".to_string(),
+        (_, false) => "LIVE | Keyboard".to_string(),
     }
 }
 
@@ -1397,36 +1437,33 @@ fn render_arena_and_fx(
         &fx,
         time.elapsed_secs(),
     );
+    // Counter-offset camera kick so the Sheet Music QA panel stays rock-steady and locked to its UI frame!
     sheet_music::render_sheet_music_panel(
         &mut painter,
         &session.sheet_score,
         &session.gameplay.note_statuses,
         snapshot.visual_song_time_s,
         session.sheet_dock,
+        fx.camera_kick_y,
         time.elapsed_secs(),
     );
 }
 
 fn format_sheet_legend(chart: &EffectiveChart) -> String {
     if chart.active_lanes.is_empty() {
-        return "No active tracks — enable tracks below or press T".to_string();
+        return "No active tracks - enable tracks below or press T".to_string();
     }
     let mut parts = Vec::with_capacity(chart.active_lanes.len());
     for lane in LaneId::DISPLAY_ORDER {
         if !chart.active_lanes.contains(&lane) {
             continue;
         }
-        let sample_src = chart
-            .notes
-            .iter()
-            .find(|n| n.lane == lane)
-            .map(|n| n.source_instrument.as_str())
-            .unwrap_or(lane.as_str());
-        let sym = if note_uses_x_head(lane, sample_src) {
-            "×"
+        let sym = if note_uses_x_head(lane, sample_src_for_lane(chart, lane)) {
+            "X"
         } else {
-            "●"
+            "O"
         };
+        let sample_src = sample_src_for_lane(chart, lane);
         let pos_lbl = match note_staff_pos(lane, sample_src) {
             1 => "Sp1",
             3 => "Sp2",
@@ -1438,15 +1475,24 @@ fn format_sheet_legend(chart: &EffectiveChart) -> String {
             _ => "Ldg",
         };
         let name = if sample_src.to_ascii_lowercase().contains("sleigh") {
-            "SLEIGH BELLS (RIDE)"
+            "BELLS (RIDE)"
         } else if sample_src.to_ascii_lowercase().contains("tambourine") {
-            "TAMBOURINE (HI-HAT)"
+            "TAMB (HI-HAT)"
         } else {
             lane_short_label(lane)
         };
         parts.push(format!("{sym} {name} ({pos_lbl})"));
     }
-    parts.join("  ·  ")
+    parts.join(" | ")
+}
+
+fn sample_src_for_lane<'a>(chart: &'a EffectiveChart, lane: LaneId) -> &'a str {
+    chart
+        .notes
+        .iter()
+        .find(|n| n.lane == lane)
+        .map(|n| n.source_instrument.as_str())
+        .unwrap_or(lane.as_str())
 }
 
 #[cfg(test)]
@@ -1609,14 +1655,14 @@ mod tests {
                     LaneLayout::compute_for_dock(&lanes, KickDisplayMode::DedicatedColumn, dock);
                 if dock == SheetDock::Right {
                     assert!(
-                        sheet_l - layout.playfield_right_x >= 80.0,
-                        "must maintain >= 80 px visual spacer between playfield right ({}) and right sheet panel ({sheet_l})",
+                        sheet_l - layout.playfield_right_x >= 120.0,
+                        "must maintain >= 120 px split-screen zone between playfield right ({}) and right sheet panel ({sheet_l})",
                         layout.playfield_right_x
                     );
                 } else {
                     assert!(
-                        layout.playfield_left_x - sheet_r >= 80.0,
-                        "must maintain >= 80 px visual spacer between left sheet panel ({sheet_r}) and playfield left ({})",
+                        layout.playfield_left_x - sheet_r >= 120.0,
+                        "must maintain >= 120 px split-screen zone between left sheet panel ({sheet_r}) and playfield left ({})",
                         layout.playfield_left_x
                     );
                 }

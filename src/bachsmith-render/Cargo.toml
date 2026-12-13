@@ -12,3 +12,4 @@ bachsmith-audio.workspace = true
 bachsmith-gameplay.workspace = true
 bevy.workspace = true
 bevy_vector_shapes.workspace = true
+winit = "0.30"

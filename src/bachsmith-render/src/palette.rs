@@ -74,12 +74,13 @@ impl SheetDock {
     }
 
     /// Virtual 1920x1080 horizontal `(left_x, right_x)` bounds for the sheet music panel, if visible.
-    /// Leaves a clean >= 88 px visual spacer between the Space Invaders cabinet and the sheet bezel.
+    /// Leaves a clean >= 128 px split-screen zone (with a centered architectural divider) between
+    /// the Space Invaders cabinet and the sheet bezel.
     pub const fn panel_x_bounds(self) -> Option<(f32, f32)> {
         match self {
             SheetDock::Hidden => None,
-            SheetDock::Right => Some((348.0, 936.0)),
-            SheetDock::Left => Some((-936.0, -348.0)),
+            SheetDock::Right => Some((338.0, 940.0)),
+            SheetDock::Left => Some((-940.0, -338.0)),
         }
     }
 
@@ -87,8 +88,17 @@ impl SheetDock {
     pub const fn playfield_x_bounds(self) -> (f32, f32) {
         match self {
             SheetDock::Hidden => (-SAFE_HALF_X, SAFE_HALF_X),
-            SheetDock::Right => (-936.0, 260.0),
-            SheetDock::Left => (-260.0, 936.0),
+            SheetDock::Right => (-940.0, 210.0),
+            SheetDock::Left => (-210.0, 940.0),
+        }
+    }
+
+    /// Virtual X coordinate of the sleek architectural vertical divider between Left & Right sides.
+    pub const fn divider_x(self) -> Option<f32> {
+        match self {
+            SheetDock::Hidden => None,
+            SheetDock::Right => Some(274.0),
+            SheetDock::Left => Some(-274.0),
         }
     }
 }
@@ -140,6 +150,7 @@ pub struct LaneLayout {
 impl LaneLayout {
     /// Canonicalize active lanes into ergonomic right-handed TV display order (`LaneId::DISPLAY_ORDER`)
     /// and compute centered, non-overlapping X coordinates within the full 1920x1080 safe playfield.
+    #[cfg(test)]
     pub fn compute(active_lanes: &[LaneId], kick_mode: KickDisplayMode) -> Self {
         Self::compute_for_dock(active_lanes, kick_mode, SheetDock::Hidden)
     }
