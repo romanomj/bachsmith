@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/bachsmith-core",
+    "src/bachsmith-chart",
+    "src/bachsmith-midi",
+    "src/bachsmith-audio",
+    "src/bachsmith-gameplay",
+    "src/bachsmith-render",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+midir = "0.11"
+rtrb = "0.3"
+cpal = "0.18"
+symphonia = { version = "0.6", features = ["wav", "mp3", "ogg", "vorbis", "flac", "pcm"] }
+rubato = "5.1"
+ssstretch = "0.1"
+bevy = { version = "0.20.1", default-features = false, features = [
+    "2d_api",
+    "2d_bevy_render",
+    "bevy_camera",
+    "bevy_core_pipeline",
+    "bevy_post_process",
+    "bevy_render",
+    "bevy_sprite",
+    "bevy_sprite_render",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_window",
+    "bevy_winit",
+    "default_font",
+    "multi_threaded",
+    "std",
+    "tonemapping_luts",
+    "zstd_rust",
+] }
+bevy_vector_shapes = { version = "0.14.0", default-features = false }
+bachsmith-core = { path = "src/bachsmith-core" }
+bachsmith-chart = { path = "src/bachsmith-chart" }
+bachsmith-midi = { path = "src/bachsmith-midi" }
+bachsmith-audio = { path = "src/bachsmith-audio" }
+bachsmith-gameplay = { path = "src/bachsmith-gameplay" }
+
+# Optimize third-party dependencies (Symphonia, Rubato, Signalsmith Stretch, Bevy) even in dev builds
+# so song decoding, resampling, slow-down DSP, and 60fps rendering stay snappy during local iteration.
+[profile.dev.package."*"]
+opt-level = 3

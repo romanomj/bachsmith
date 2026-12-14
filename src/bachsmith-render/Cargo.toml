@@ -1,0 +1,17 @@
+[package]
+name = "bachsmith-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bachsmith-core.workspace = true
+bachsmith-chart.workspace = true
+bachsmith-midi.workspace = true
+bachsmith-audio.workspace = true
+bachsmith-gameplay.workspace = true
+bevy.workspace = true
+bevy_vector_shapes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winit = "0.30"

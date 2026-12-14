@@ -1,0 +1,13 @@
+[package]
+name = "bachsmith-gameplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bachsmith-core.workspace = true
+bachsmith-chart.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
