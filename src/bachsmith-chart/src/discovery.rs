@@ -80,25 +80,27 @@ pub fn resolve_audio_path(song_dir: &Path, audio_file: &str) -> Result<PathBuf, 
         });
     }
 
-    if let (Ok(canon_dir), Ok(canon_audio)) = (fs::canonicalize(song_dir), fs::canonicalize(&candidate)) {
-        if !canon_audio.starts_with(&canon_dir) {
-            return Err(ChartError::UnsafeAudioPath {
-                audio_file: audio_file.to_string(),
-                reason: "resolved audio path escapes the song directory",
-            });
-        }
+    let canon_dir = fs::canonicalize(song_dir).map_err(|_| ChartError::UnsafeAudioPath {
+        audio_file: audio_file.to_string(),
+        reason: "could not canonicalize song directory to verify audio path boundary",
+    })?;
+    let canon_audio = fs::canonicalize(&candidate).map_err(|_| ChartError::UnsafeAudioPath {
+        audio_file: audio_file.to_string(),
+        reason: "could not canonicalize audio path to verify song directory boundary",
+    })?;
+    if !canon_audio.starts_with(&canon_dir) {
+        return Err(ChartError::UnsafeAudioPath {
+            audio_file: audio_file.to_string(),
+            reason: "resolved audio path escapes the song directory",
+        });
     }
 
     Ok(candidate)
 }
 
-/// Load and validate `song_dir/chart.json`, verify `song.audio_file` exists on disk, and merge
-/// optional `song_dir/chart.overrides.json`.
-///
-/// Fault isolation rule: if `chart.overrides.json` exists but is malformed or fails merge validation,
-/// this loader falls back cleanly to the valid base `chart.json` and records a
-/// [`ChartWarning::OverridesIgnored`] warning rather than dropping a playable song.
-pub fn load_song_chart(song_dir: &Path) -> Result<LoadedChart, ChartError> {
+/// Internal helper returning both the loaded chart and its validated on-disk audio path
+/// so directory discovery avoids redundant filesystem resolution passes.
+fn load_song_chart_with_audio_path(song_dir: &Path) -> Result<(LoadedChart, PathBuf), ChartError> {
     let chart_path = song_dir.join("chart.json");
     let raw_chart = fs::read_to_string(&chart_path).map_err(|err| ChartError::Io {
         path: "chart.json".to_string(),
@@ -106,10 +108,9 @@ pub fn load_song_chart(song_dir: &Path) -> Result<LoadedChart, ChartError> {
     })?;
 
     let chart = parse_chart_str(&raw_chart)?;
-    let mut base_loaded = merge_and_validate(chart.clone(), None)?;
 
     // Verify backing audio exists inside song_dir (not checked by pure schema validation).
-    resolve_audio_path(song_dir, &chart.song.audio_file)?;
+    let audio_path = resolve_audio_path(song_dir, &chart.song.audio_file)?;
 
     let overrides_path = song_dir.join("chart.overrides.json");
     if overrides_path.exists() {
@@ -119,22 +120,35 @@ pub fn load_song_chart(song_dir: &Path) -> Result<LoadedChart, ChartError> {
                 message: err.to_string(),
             })
             .and_then(|raw| parse_overrides_str(&raw))
-            .and_then(|ovr| merge_and_validate(chart, Some(ovr)));
+            .and_then(|ovr| merge_and_validate(chart.clone(), Some(ovr)));
 
         match override_result {
-            Ok(loaded) => return Ok(loaded),
+            Ok(loaded) => return Ok((loaded, audio_path)),
             Err(err) => {
+                // Only fall back to base merge if the base chart itself is valid.
+                let mut base_loaded = merge_and_validate(chart, None)?;
                 let warning = ChartWarning::OverridesIgnored {
                     reason: err.to_string(),
                 };
                 base_loaded.effective.warnings.push(warning.to_string());
                 base_loaded.warnings.push(warning);
-                return Ok(base_loaded);
+                return Ok((base_loaded, audio_path));
             }
         }
     }
 
-    Ok(base_loaded)
+    let base_loaded = merge_and_validate(chart, None)?;
+    Ok((base_loaded, audio_path))
+}
+
+/// Load and validate `song_dir/chart.json`, verify `song.audio_file` exists on disk, and merge
+/// optional `song_dir/chart.overrides.json`.
+///
+/// Fault isolation rule: if `chart.overrides.json` exists but is malformed or fails merge validation,
+/// this loader falls back cleanly to the valid base `chart.json` and records a
+/// [`ChartWarning::OverridesIgnored`] warning rather than dropping a playable song.
+pub fn load_song_chart(song_dir: &Path) -> Result<LoadedChart, ChartError> {
+    load_song_chart_with_audio_path(song_dir).map(|(loaded, _)| loaded)
 }
 
 /// Scan immediate (`depth = 1`) subdirectories of `songs_root` with complete fault isolation.
@@ -185,11 +199,8 @@ pub fn discover_songs_with_report(songs_root: &Path) -> DiscoveryReport {
             continue;
         }
 
-        match load_song_chart(&dir_path) {
-            Ok(loaded) => {
-                let audio_path =
-                    resolve_audio_path(&dir_path, &loaded.effective.song.audio_file)
-                        .unwrap_or_else(|_| dir_path.join(&loaded.effective.song.audio_file));
+        match load_song_chart_with_audio_path(&dir_path) {
+            Ok((loaded, audio_path)) => {
                 songs.push(DiscoveredSong {
                     slug,
                     dir: dir_path,

@@ -21,6 +21,16 @@ pub enum NoteStatus {
     Cleared(HitTier),
     /// Passed calibrated `late_save_ms` without a hit; crashed gently into the ground deck.
     Missed,
+    /// Bypassed intentionally via timeline seek or A–B practice loop (not scored, not missed).
+    Skipped,
+}
+
+impl NoteStatus {
+    /// True once a note can no longer be hit or expired.
+    #[inline]
+    pub const fn is_resolved(self) -> bool {
+        matches!(self, Self::Cleared(_) | Self::Missed | Self::Skipped)
+    }
 }
 
 /// Cumulative no-fail progress and score breakdown for the current playthrough.
@@ -39,6 +49,18 @@ pub struct ScoreSummary {
     pub stray_hits: usize,
     pub current_streak: usize,
     pub best_streak: usize,
+    /// Number of matched hits included in signed timing telemetry (excluding `Save`).
+    #[serde(default)]
+    pub scored_hit_count: usize,
+    /// Count of scored hits arriving early (`error_ms < -10.0`).
+    #[serde(default)]
+    pub early_count: usize,
+    /// Count of scored hits arriving late (`error_ms > +10.0`).
+    #[serde(default)]
+    pub late_count: usize,
+    /// Sum of signed calibrated timing errors in integer microseconds for exact telemetry.
+    #[serde(default)]
+    pub signed_error_sum_us: i64,
 }
 
 impl ScoreSummary {
@@ -49,6 +71,15 @@ impl ScoreSummary {
         } else {
             let base = self.total_points.saturating_sub(self.roll_bonus_points);
             (base as f64 / self.max_base_points as f64 * 100.0).clamp(0.0, 100.0)
+        }
+    }
+
+    /// Mean signed timing error in milliseconds (negative = rushing/early, positive = dragging/late).
+    pub fn mean_error_ms(&self) -> Option<f64> {
+        if self.scored_hit_count == 0 {
+            None
+        } else {
+            Some(self.signed_error_sum_us as f64 / (self.scored_hit_count as f64 * 1000.0))
         }
     }
 }

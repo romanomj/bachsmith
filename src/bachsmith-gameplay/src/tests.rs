@@ -926,3 +926,73 @@ fn filter_chart_lanes_and_live_track_toggle_preserves_song_time() {
     assert_eq!(state.chart.notes[0].id, "s2");
     assert_eq!(state.score.missed_count, 0);
 }
+
+#[test]
+fn seek_epoch_accepts_first_fresh_hit_and_tracks_signed_timing_telemetry() {
+    let chart = make_chart(
+        10.0,
+        1.5,
+        vec![
+            make_hit_note(0, "n1", 1.0, LaneId::Snare),
+            make_hit_note(1, "n2", 2.0, LaneId::Snare),
+            make_hit_note(2, "n3", 9.8, LaneId::Snare),
+        ],
+    );
+    let mut state = GameplayState::new(chart, TimingConfig::default(), CalibrationOffsets::default());
+    let t0 = Instant::now();
+
+    // New seek_epoch (1) with a fresh hit stamped right at clock.qpc_instant (+20 ms late) -> MUST match!
+    let c1 = AudioClockSnapshot {
+        song_time_s: 1.020,
+        qpc_instant: t0,
+        playback_rate: 1.0,
+        playing: true,
+        seek_epoch: 1,
+    };
+    let j1 = state.process_hit(pad_hit(t0, LaneId::Snare), &c1);
+    assert!(matches!(
+        j1,
+        HitJudgment::Matched {
+            note_index: 0,
+            tier: HitTier::Perfect,
+            ..
+        }
+    ));
+
+    // Second hit -10 ms early -> mean signed error = (+20 + -10) / 2 = +5 ms.
+    let t1 = t0 + Duration::from_millis(970);
+    let c2 = AudioClockSnapshot {
+        song_time_s: 1.990,
+        qpc_instant: t1,
+        playback_rate: 1.0,
+        playing: true,
+        seek_epoch: 1,
+    };
+    let _ = state.process_hit(pad_hit(t1, LaneId::Snare), &c2);
+    assert_eq!(state.score.scored_hit_count, 2);
+    assert_eq!(state.score.late_count, 1);
+    assert!((state.score.mean_error_ms().unwrap() - 5.0).abs() < 0.05);
+
+    // Non-destructive seek_to(1.5) marks n1 Skipped and resets n2, n3 to Pending without removing n1.
+    state.seek_to(1.5, 2);
+    assert_eq!(state.chart.notes.len(), 3);
+    assert_eq!(state.note_statuses[0], NoteStatus::Skipped);
+    assert_eq!(state.note_statuses[1], NoteStatus::Pending);
+    assert_eq!(state.note_statuses[2], NoteStatus::Pending);
+    assert_eq!(state.score.total_notes, 2);
+    assert_eq!(state.score.scored_hit_count, 0);
+
+    // Audio EOF with playing == false still expires n2 and n3 via internal post-EOF tail clock!
+    let eof_clock = AudioClockSnapshot {
+        song_time_s: 10.0,
+        qpc_instant: t1,
+        playback_rate: 1.0,
+        playing: false,
+        seek_epoch: 2,
+    };
+    state.tick_with_audio_state(&eof_clock, t1, 0.20, true);
+    assert!(!state.song_finished); // n3 at 9.8 + 0.75 = 10.55 > 10.20
+    state.tick_with_audio_state(&eof_clock, t1, 0.45, true);
+    assert!(state.song_finished);
+    assert_eq!(state.note_statuses[2], NoteStatus::Missed);
+}

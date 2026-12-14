@@ -118,15 +118,23 @@ impl CalibrationConfig {
                 self.schema_version, CALIBRATION_SCHEMA_VERSION
             )));
         }
-        if !self.audio_hit_offset_ms.is_finite() {
-            return Err(MidiError::InvalidConfig(
-                "audio_hit_offset_ms must be finite".to_string(),
-            ));
+        if !self.audio_hit_offset_ms.is_finite()
+            || !(CALIBRATION_OFFSET_MIN_MS..=CALIBRATION_OFFSET_MAX_MS)
+                .contains(&self.audio_hit_offset_ms)
+        {
+            return Err(MidiError::InvalidConfig(format!(
+                "audio_hit_offset_ms {} must be finite and within [{CALIBRATION_OFFSET_MIN_MS}, {CALIBRATION_OFFSET_MAX_MS}]",
+                self.audio_hit_offset_ms
+            )));
         }
-        if !self.tv_visual_offset_ms.is_finite() {
-            return Err(MidiError::InvalidConfig(
-                "tv_visual_offset_ms must be finite".to_string(),
-            ));
+        if !self.tv_visual_offset_ms.is_finite()
+            || !(CALIBRATION_OFFSET_MIN_MS..=CALIBRATION_OFFSET_MAX_MS)
+                .contains(&self.tv_visual_offset_ms)
+        {
+            return Err(MidiError::InvalidConfig(format!(
+                "tv_visual_offset_ms {} must be finite and within [{CALIBRATION_OFFSET_MIN_MS}, {CALIBRATION_OFFSET_MAX_MS}]",
+                self.tv_visual_offset_ms
+            )));
         }
         if let Some(stats) = &self.last_calibration_stats {
             if !stats.audio_hit_iqr_ms.is_finite() || stats.audio_hit_iqr_ms < 0.0 {

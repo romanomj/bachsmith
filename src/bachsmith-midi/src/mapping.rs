@@ -72,7 +72,7 @@ impl PadMappingConfig {
         serde_json::to_string_pretty(self).map_err(|e| MidiError::Parse(e.to_string()))
     }
 
-    /// Persist this configuration to a JSON file path.
+    /// Persist this configuration atomically to a JSON file path (sibling temp file + rename).
     pub fn save_json_path(&self, path: impl AsRef<Path>) -> Result<(), MidiError> {
         let json = self.to_json_string_pretty()?;
         let path_ref = path.as_ref();
@@ -82,8 +82,17 @@ impl PadMappingConfig {
                     .map_err(|e| MidiError::Io(format!("{}: {e}", parent.display())))?;
             }
         }
-        fs::write(path_ref, json)
-            .map_err(|e| MidiError::Io(format!("{}: {e}", path_ref.display())))
+        let file_name = path_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mapping.json");
+        let tmp_path = path_ref.with_file_name(format!("{file_name}.tmp"));
+        fs::write(&tmp_path, json)
+            .map_err(|e| MidiError::Io(format!("{}: {e}", tmp_path.display())))?;
+        fs::rename(&tmp_path, path_ref).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            MidiError::Io(format!("{}: {e}", path_ref.display()))
+        })
     }
 
     /// Validate schema version, ranges, and note uniqueness.
@@ -179,8 +188,8 @@ pub struct NoteMappingEntry {
 pub struct HitMapper {
     config: PadMappingConfig,
     note_lookup: [Option<usize>; 128],
-    last_hit_ns: [Option<u64>; PadId::COUNT],
-    last_hihat_pedal_ns: Option<u64>,
+    last_hit: [Option<(u64, u8)>; PadId::COUNT],
+    last_hihat_pedal: Option<(u64, u8)>,
     latest_cc4: Option<u8>,
     stats: MidiStats,
 }
@@ -192,8 +201,8 @@ impl HitMapper {
         Ok(Self {
             config,
             note_lookup,
-            last_hit_ns: [None; PadId::COUNT],
-            last_hihat_pedal_ns: None,
+            last_hit: [None; PadId::COUNT],
+            last_hihat_pedal: None,
             latest_cc4: None,
             stats: MidiStats::default(),
         })
@@ -214,8 +223,8 @@ impl HitMapper {
 
     /// Reset per-pad debounce timestamps, cached CC4 state, and counters.
     pub fn reset_state(&mut self) {
-        self.last_hit_ns = [None; PadId::COUNT];
-        self.last_hihat_pedal_ns = None;
+        self.last_hit = [None; PadId::COUNT];
+        self.last_hihat_pedal = None;
         self.latest_cc4 = None;
         self.stats = MidiStats::default();
     }
@@ -299,25 +308,36 @@ impl HitMapper {
                 // closing the hi-hat with the left foot immediately before a stick strike
                 // never swallows the stick hit, while same-pad piezo bounces are still suppressed.
                 let last_slot = if is_pedal_event {
-                    &mut self.last_hihat_pedal_ns
+                    &mut self.last_hihat_pedal
                 } else {
-                    &mut self.last_hit_ns[pad.as_index()]
+                    &mut self.last_hit[pad.as_index()]
                 };
-                if let Some(last_ns) = *last_slot {
-                    if raw.t_ns >= last_ns && raw.t_ns - last_ns < debounce_ns {
+                if let Some((last_ns, prev_vel)) = *last_slot {
+                    if raw.t_ns < last_ns {
+                        // Reject out-of-order stale timestamp without moving the debounce anchor backwards.
                         self.stats.debounced_hits += 1;
                         return None;
                     }
+                    if raw.t_ns - last_ns < debounce_ns {
+                        // Velocity-aware breakthrough: a strong intentional strike right after
+                        // a tiny stick-rest / vibration ghost (vel <= 16) is never swallowed.
+                        let breaks_through = prev_vel <= 16
+                            && velocity >= prev_vel.saturating_mul(3).max(40);
+                        if !breaks_through {
+                            self.stats.debounced_hits += 1;
+                            return None;
+                        }
+                    }
                 }
-                *last_slot = Some(raw.t_ns);
+                *last_slot = Some((raw.t_ns, velocity));
             } else if is_pedal_event {
-                self.last_hihat_pedal_ns = Some(raw.t_ns);
+                self.last_hihat_pedal = Some((raw.t_ns, velocity));
             } else {
-                self.last_hit_ns[pad.as_index()] = Some(raw.t_ns);
+                self.last_hit[pad.as_index()] = Some((raw.t_ns, velocity));
             }
 
             let hihat_state = if pad == PadId::HiHat {
-                let state = entry.hihat_state.unwrap_or_else(|| match self.latest_cc4 {
+                let state = entry.hihat_state.unwrap_or(match self.latest_cc4 {
                     Some(cc4) if cc4 >= self.config.hihat_closed_cc_threshold => HiHatState::Closed,
                     Some(_) => HiHatState::Open,
                     None => HiHatState::Unknown,

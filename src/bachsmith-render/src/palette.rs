@@ -3,6 +3,7 @@
 
 use bachsmith_core::LaneId;
 use bevy::prelude::Color;
+use serde::{Deserialize, Serialize};
 
 /// Virtual 1920x1080 living-room TV canvas dimensions.
 pub const VIRTUAL_WIDTH: f32 = 1920.0;
@@ -31,7 +32,8 @@ pub const DECK_Y: f32 = -440.0;
 const MIN_PLAYFIELD_HALF_W: f32 = 390.0;
 
 /// Side-docking mode for the Live Scrolling Percussion Sheet Music QA panel (`N` cycles, `Shift+N` flips).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SheetDock {
     /// Full-width centered Space Invaders playfield; sheet music hidden.
     Hidden,
@@ -104,9 +106,11 @@ impl SheetDock {
 }
 
 /// Visual presentation mode for `LaneId::Kick` (live-toggleable via `G`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KickDisplayMode {
     /// Kick gets its own centered vertical column and neon blaster turret.
+    #[default]
     DedicatedColumn,
     /// Kick is omitted from vertical columns; kick aliens descend as full-width horizontal
     /// plasma bars that explode into a sweeping upward ground shockwave when kicked.

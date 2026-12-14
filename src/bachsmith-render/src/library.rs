@@ -43,13 +43,21 @@ impl SongLibrary {
         if let Some(root) = songs_dir {
             let discovered = discover_songs(root);
             for song in discovered {
-                if let Ok(loaded) = load_song_chart(&song.dir) {
-                    entries.push(SongEntry {
-                        slug: song.slug,
-                        chart: loaded.effective,
-                        audio_path: Some(song.audio_path),
-                        is_synthetic: false,
-                    });
+                match load_song_chart(&song.dir) {
+                    Ok(loaded) => {
+                        entries.push(SongEntry {
+                            slug: song.slug,
+                            chart: loaded.effective,
+                            audio_path: Some(song.audio_path),
+                            is_synthetic: false,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "bachsmith-render: skipping local song '{}' ({err})",
+                            song.slug
+                        );
+                    }
                 }
             }
 
@@ -103,6 +111,16 @@ impl SongLibrary {
         self.entries.get(index)
     }
 
+    pub fn entries(&self) -> &[SongEntry] {
+        &self.entries
+    }
+
+    pub fn index_of_slug(&self, slug: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| entry.slug.eq_ignore_ascii_case(slug))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -126,12 +144,27 @@ impl SongLibrary {
     }
 }
 
-/// Locate the `songs/` directory by checking `./songs` first, then walking up 1–2 parent
-/// directories (supporting launches from `src/bachsmith-render` or `target/release`).
+/// Locate the `songs/` directory by checking `./songs` (and parent dirs of CWD) first,
+/// then walking up parent directories of the running executable (supporting Windows shortcuts,
+/// taskbar pins, and portable release folders).
 pub fn find_songs_dir() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir = Some(cwd.as_path());
         for _ in 0..=2 {
+            let Some(current) = dir else {
+                break;
+            };
+            let candidate = current.join("songs");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+            dir = current.parent();
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        let mut dir = exe_path.parent();
+        for _ in 0..=3 {
             let Some(current) = dir else {
                 break;
             };

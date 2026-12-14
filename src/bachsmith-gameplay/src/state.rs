@@ -147,6 +147,12 @@ pub struct GameplayState {
     /// hits spanning consecutive render frames still emit `GameplayEvent::ChordAccent`.
     recent_chord_hits: [Option<RecentChordHit>; LaneId::COUNT],
     pending_events: Vec<GameplayEvent>,
+    /// Sliding lower-bound cursor: all notes at index `< first_unresolved_idx` are resolved,
+    /// keeping per-frame ticks, snapshots, and hit lookups `O(W)` in the active window.
+    first_unresolved_idx: usize,
+    /// Accumulated wall-clock seconds after backing audio EOF (`audio_finished && !clock.playing`)
+    /// so pending notes within `late_save_ms` and active rolls still finish deterministically.
+    eof_tail_wall_s: f64,
 }
 
 impl GameplayState {
@@ -179,7 +185,14 @@ impl GameplayState {
             epoch_guard_instant: None,
             recent_chord_hits: [None; LaneId::COUNT],
             pending_events: Vec::new(),
+            first_unresolved_idx: 0,
+            eof_tail_wall_s: 0.0,
         }
+    }
+
+    /// Update M7 split audio/visual calibration offsets live without interrupting playback.
+    pub fn set_calibration(&mut self, calibration: CalibrationOffsets) {
+        self.calibration = calibration;
     }
 
     /// Compute the exact negative launch `start_song_time_s` guaranteeing zero pre-roll underflow
@@ -200,7 +213,6 @@ impl GameplayState {
     pub fn process_hit(&mut self, hit: PadHitEvent, clock: &AudioClockSnapshot) -> HitJudgment {
         if clock.seek_epoch != self.last_seek_epoch {
             self.sync_seek_epoch(clock);
-            return HitJudgment::IgnoredPaused;
         }
         if !clock.playing {
             return HitJudgment::IgnoredPaused;
@@ -212,7 +224,9 @@ impl GameplayState {
         }
 
         let r = clock.playback_rate.max(1e-6);
-        let dt_obs = clock.signed_wall_delta_s(hit.received_at);
+        let dt_obs = clock
+            .signed_wall_delta_s(hit.received_at)
+            .min(MAX_CLOCK_EXTRAPOLATION_S);
         let dt_cal = dt_obs - (self.calibration.audio_hit_offset_ms / 1000.0);
         let t_hit_song = clock.song_time_s + r * dt_cal;
 
@@ -261,6 +275,18 @@ impl GameplayState {
         let note_effective_time_s = note.effective_time_s;
         let note_type = note.note_type;
 
+        // If starting a new roll on a lane that still had an earlier active roll in tail grace,
+        // complete the earlier roll cleanly so only one roll stays active on that lane.
+        if note_type == NoteType::Roll {
+            for idx in self.first_unresolved_idx..note_idx {
+                if self.chart.notes[idx].lane == hit.lane {
+                    if let NoteStatus::ActiveRoll { onset_tier, .. } = self.note_statuses[idx] {
+                        self.note_statuses[idx] = NoteStatus::Cleared(onset_tier);
+                    }
+                }
+            }
+        }
+
         self.note_statuses[note_idx] = match note_type {
             NoteType::Hit => NoteStatus::Cleared(tier),
             NoteType::Roll => NoteStatus::ActiveRoll {
@@ -268,6 +294,7 @@ impl GameplayState {
                 bonus_awarded: 0,
             },
         };
+        self.advance_unresolved_cursor();
 
         let points_awarded = tier.points();
         self.score.total_points += points_awarded as u64;
@@ -299,6 +326,16 @@ impl GameplayState {
         }
 
         if tier.is_scored() {
+            self.score.scored_hit_count += 1;
+            self.score.signed_error_sum_us = self
+                .score
+                .signed_error_sum_us
+                .saturating_add((error_ms * 1000.0).round() as i64);
+            if error_ms < -10.0 {
+                self.score.early_count += 1;
+            } else if error_ms > 10.0 {
+                self.score.late_count += 1;
+            }
             let dmg = &mut self.deck_damage[hit.lane.as_index()];
             *dmg = (*dmg - DECK_REPAIR_PER_SCORED_HIT).max(0.0);
         }
@@ -348,22 +385,41 @@ impl GameplayState {
         if clock.seek_epoch != self.last_seek_epoch {
             self.sync_seek_epoch(clock);
         }
+        let dt_pos = if dt_wall_s.is_finite() && dt_wall_s > 0.0 {
+            dt_wall_s
+        } else {
+            0.0
+        };
         if !clock.playing {
-            return;
+            if !audio_finished || self.song_finished {
+                return;
+            }
+            self.eof_tail_wall_s += dt_pos;
+        } else {
+            self.eof_tail_wall_s = 0.0;
         }
 
-        if dt_wall_s.is_finite() && dt_wall_s > 0.0 {
-            let repair = (DECK_REPAIR_PER_SEC * dt_wall_s) as f32;
+        if dt_pos > 0.0 {
+            let repair = (DECK_REPAIR_PER_SEC * dt_pos) as f32;
             for dmg in &mut self.deck_damage {
                 *dmg = (*dmg - repair).max(0.0);
             }
         }
 
         let r = clock.playback_rate.max(1e-6);
-        let t_now_song = clock.song_time_at(now, MAX_CLOCK_EXTRAPOLATION_S);
+        let t_now_song = if clock.playing {
+            clock.song_time_at(now, MAX_CLOCK_EXTRAPOLATION_S)
+        } else {
+            clock.song_time_s + r * self.eof_tail_wall_s
+        };
         let t_now_cal_song = t_now_song - r * (self.calibration.audio_hit_offset_ms / 1000.0);
 
-        for (idx, note) in self.chart.notes.iter().enumerate() {
+        // Upper cutoff: notes strictly beyond `t_now_cal_song` cannot have expired or finished.
+        for idx in self.first_unresolved_idx..self.chart.notes.len() {
+            let note = &self.chart.notes[idx];
+            if note.effective_time_s > t_now_cal_song {
+                break;
+            }
             match self.note_statuses[idx] {
                 NoteStatus::ActiveRoll { onset_tier, .. } => {
                     let duration_s = note.duration_s.unwrap_or(0.0);
@@ -388,18 +444,13 @@ impl GameplayState {
                         });
                     }
                 }
-                NoteStatus::Cleared(_) | NoteStatus::Missed => {}
+                NoteStatus::Cleared(_) | NoteStatus::Missed | NoteStatus::Skipped => {}
             }
         }
+        self.advance_unresolved_cursor();
 
-        if audio_finished {
-            let all_resolved = self
-                .note_statuses
-                .iter()
-                .all(|s| matches!(s, NoteStatus::Cleared(_) | NoteStatus::Missed));
-            if all_resolved {
-                self.song_finished = true;
-            }
+        if audio_finished && self.first_unresolved_idx >= self.note_statuses.len() {
+            self.song_finished = true;
         }
     }
 
@@ -420,9 +471,7 @@ impl GameplayState {
 
     /// Reset all note statuses, chord buffer, deck damage, and counters cleanly on song restart.
     pub fn reset(&mut self, new_seek_epoch: u64) {
-        for status in &mut self.note_statuses {
-            *status = NoteStatus::Pending;
-        }
+        self.note_statuses.fill(NoteStatus::Pending);
         let total_notes = self.chart.notes.len();
         self.score = ScoreSummary {
             max_base_points: (total_notes as u64) * (HitTier::Perfect.points() as u64),
@@ -435,6 +484,38 @@ impl GameplayState {
         self.song_finished = false;
         self.recent_chord_hits = [None; LaneId::COUNT];
         self.pending_events.clear();
+        self.first_unresolved_idx = 0;
+        self.eof_tail_wall_s = 0.0;
+    }
+
+    /// Non-destructive seek (used for clickable timeline scrub, measure jump, and A–B loop):
+    /// marks notes strictly before `target_song_time_s - 0.05` as [`NoteStatus::Skipped`] and
+    /// resets all remaining notes to [`NoteStatus::Pending`] without mutating `self.chart.notes`.
+    pub fn seek_to(&mut self, target_song_time_s: f64, new_seek_epoch: u64) {
+        let cutoff = target_song_time_s - 0.05;
+        let mut playable_notes = 0usize;
+        for (idx, note) in self.chart.notes.iter().enumerate() {
+            if note.effective_time_s < cutoff {
+                self.note_statuses[idx] = NoteStatus::Skipped;
+            } else {
+                self.note_statuses[idx] = NoteStatus::Pending;
+                playable_notes += 1;
+            }
+        }
+        self.score = ScoreSummary {
+            max_base_points: (playable_notes as u64) * (HitTier::Perfect.points() as u64),
+            total_notes: playable_notes,
+            ..ScoreSummary::default()
+        };
+        self.deck_damage = [0.0; LaneId::COUNT];
+        self.last_seek_epoch = new_seek_epoch;
+        self.epoch_guard_instant = None;
+        self.song_finished = false;
+        self.recent_chord_hits = [None; LaneId::COUNT];
+        self.pending_events.clear();
+        self.first_unresolved_idx = 0;
+        self.eof_tail_wall_s = 0.0;
+        self.advance_unresolved_cursor();
     }
 
     /// Live-swap the active chart (e.g., when enabling/disabling specific study tracks mid-song)
@@ -444,18 +525,51 @@ impl GameplayState {
         mut chart: EffectiveChart,
         current_song_time_s: f64,
     ) {
-        // Keep only upcoming notes (or notes right at the playhead) so toggling a track on
-        // mid-song doesn't immediately dump missed crashes from earlier in the song.
-        chart.notes.retain(|n| n.effective_time_s >= current_song_time_s - 0.05);
+        use std::collections::{HashMap, HashSet};
+
+        // Remember any currently active rolls and recently resolved note IDs so toggling tracks
+        // mid-roll or immediately after hitting a note never drops an active roll or re-spawns a cleared note.
+        let mut prev_active_rolls: HashMap<String, NoteStatus> = HashMap::new();
+        let mut prev_resolved_ids: HashSet<String> = HashSet::new();
+        for (idx, prev_note) in self.chart.notes.iter().enumerate() {
+            match self.note_statuses[idx] {
+                status @ NoteStatus::ActiveRoll { .. } => {
+                    prev_active_rolls.insert(prev_note.id.clone(), status);
+                }
+                NoteStatus::Cleared(_) | NoteStatus::Missed | NoteStatus::Skipped => {
+                    if prev_note.effective_time_s >= current_song_time_s - 0.15 {
+                        prev_resolved_ids.insert(prev_note.id.clone());
+                    }
+                }
+                NoteStatus::Pending => {}
+            }
+        }
+
+        // Keep upcoming notes (or active rolls still underway) while excluding notes already
+        // passed or already resolved right at the playhead.
+        chart.notes.retain(|n| {
+            if prev_active_rolls.contains_key(&n.id) {
+                return true;
+            }
+            n.effective_time_s >= current_song_time_s - 0.05 && !prev_resolved_ids.contains(&n.id)
+        });
         for (idx, note) in chart.notes.iter_mut().enumerate() {
             note.index = idx;
         }
 
         let active_lanes = chart.active_lanes.clone();
         let remaining_notes = chart.notes.len();
+        let mut statuses = Vec::with_capacity(remaining_notes);
+        for note in &chart.notes {
+            if let Some(&roll_status) = prev_active_rolls.get(&note.id) {
+                statuses.push(roll_status);
+            } else {
+                statuses.push(NoteStatus::Pending);
+            }
+        }
         self.chart = chart;
         self.active_lanes = active_lanes;
-        self.note_statuses = vec![NoteStatus::Pending; remaining_notes];
+        self.note_statuses = statuses;
         self.score = ScoreSummary {
             max_base_points: (remaining_notes as u64) * (HitTier::Perfect.points() as u64),
             total_notes: remaining_notes,
@@ -465,6 +579,9 @@ impl GameplayState {
         self.recent_chord_hits = [None; LaneId::COUNT];
         self.pending_events.clear();
         self.song_finished = false;
+        self.first_unresolved_idx = 0;
+        self.eof_tail_wall_s = 0.0;
+        self.advance_unresolved_cursor();
     }
 
     /// Drain transient blast/crash/chord events accumulated since the last render frame.
@@ -484,7 +601,8 @@ impl GameplayState {
         let lookahead_s = self.timing.lookahead_s.max(1e-6);
 
         let mut aliens = Vec::new();
-        for (idx, note) in self.chart.notes.iter().enumerate() {
+        for idx in self.first_unresolved_idx..self.chart.notes.len() {
+            let note = &self.chart.notes[idx];
             let status = self.note_statuses[idx];
             if !matches!(status, NoteStatus::Pending | NoteStatus::ActiveRoll { .. }) {
                 continue;
@@ -495,7 +613,8 @@ impl GameplayState {
 
             let is_active_roll = matches!(status, NoteStatus::ActiveRoll { .. });
             if !is_active_roll && wall_tti_s > lookahead_s + SPAWN_VISIBILITY_MARGIN_S {
-                continue;
+                // `chart.notes` is strictly sorted by `effective_time_s`: no later note can be visible.
+                break;
             }
 
             let progress = self.compute_alien_progress(note.effective_time_s, t_now_song, r);
@@ -550,6 +669,14 @@ impl GameplayState {
         }
     }
 
+    fn advance_unresolved_cursor(&mut self) {
+        while self.first_unresolved_idx < self.note_statuses.len()
+            && self.note_statuses[self.first_unresolved_idx].is_resolved()
+        {
+            self.first_unresolved_idx += 1;
+        }
+    }
+
     fn sync_seek_epoch(&mut self, clock: &AudioClockSnapshot) {
         self.last_seek_epoch = clock.seek_epoch;
         self.epoch_guard_instant = Some(clock.qpc_instant);
@@ -562,7 +689,13 @@ impl GameplayState {
         t_hit_song: f64,
         r: f64,
     ) -> Option<(usize, HitTier, u32)> {
-        for (idx, note) in self.chart.notes.iter().enumerate() {
+        let max_early_song = r * (self.timing.early_save_ms / 1000.0);
+        let scan_end = self
+            .chart
+            .notes
+            .partition_point(|n| n.effective_time_s <= t_hit_song + max_early_song);
+        for idx in (self.first_unresolved_idx..scan_end).rev() {
+            let note = &self.chart.notes[idx];
             if note.lane != lane {
                 continue;
             }
@@ -583,12 +716,19 @@ impl GameplayState {
     }
 
     fn has_roll_preempting_pending_note(&self, lane: LaneId, t_hit_song: f64, r: f64) -> bool {
-        for (idx, note) in self.chart.notes.iter().enumerate() {
+        let preempt_early = ROLL_PREEMPT_EARLY_MS.max(-self.timing.early_save_ms);
+        let preempt_late = ROLL_PREEMPT_LATE_MS.min(self.timing.late_save_ms);
+        let max_note_t = t_hit_song + r * (-preempt_early / 1000.0) + 1e-6;
+        for idx in self.first_unresolved_idx..self.chart.notes.len() {
+            let note = &self.chart.notes[idx];
+            if note.effective_time_s > max_note_t {
+                break;
+            }
             if note.lane != lane || !matches!(self.note_statuses[idx], NoteStatus::Pending) {
                 continue;
             }
             let error_ms = ((t_hit_song - note.effective_time_s) / r) * 1000.0;
-            if (ROLL_PREEMPT_EARLY_MS..=ROLL_PREEMPT_LATE_MS).contains(&error_ms) {
+            if (preempt_early..=preempt_late).contains(&error_ms) {
                 return true;
             }
         }
@@ -610,8 +750,13 @@ impl GameplayState {
         }
 
         let mut best: Option<Candidate> = None;
+        let max_note_t = t_hit_song + r * (self.timing.early_save_ms / 1000.0) + 1e-6;
 
-        for (idx, note) in self.chart.notes.iter().enumerate() {
+        for idx in self.first_unresolved_idx..self.chart.notes.len() {
+            let note = &self.chart.notes[idx];
+            if note.effective_time_s > max_note_t {
+                break;
+            }
             if note.lane != lane || !matches!(self.note_statuses[idx], NoteStatus::Pending) {
                 continue;
             }

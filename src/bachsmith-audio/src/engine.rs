@@ -5,7 +5,7 @@
 //! [`AudioClockSnapshot`] updates for `bachsmith-gameplay` and `bachsmith-render`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -58,11 +58,14 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
 /// `AudioEngine` is `Send + Sync`, allowing direct insertion as a Bevy `Resource`.
 pub struct AudioEngine {
     _stream: cpal::Stream,
+    device_id: Option<String>,
     device_name: String,
     sample_rate: u32,
     core: Arc<Mutex<PlaybackCore>>,
     clock: Arc<Mutex<AudioClockSnapshot>>,
     finished: Arc<AtomicBool>,
+    stream_healthy: Arc<AtomicBool>,
+    master_gain: Arc<AtomicU32>,
 }
 
 // Compile-time guarantee that AudioEngine can be stored as a Bevy Resource.
@@ -78,6 +81,7 @@ impl AudioEngine {
     pub fn new(preferred_device: Option<&str>) -> Result<Self, AudioError> {
         let host = cpal::default_host();
         let device = select_output_device(&host, preferred_device)?;
+        let device_id = device.id().ok().map(|id| id.to_string());
         let device_name = device_display_name(&device);
 
         let supported_config = device.default_output_config().map_err(|e| {
@@ -100,6 +104,8 @@ impl AudioEngine {
         let initial_snapshot = core.lock().unwrap_or_else(|p| p.into_inner()).snapshot();
         let clock = Arc::new(Mutex::new(initial_snapshot));
         let finished = Arc::new(AtomicBool::new(false));
+        let stream_healthy = Arc::new(AtomicBool::new(true));
+        let master_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
 
         let stream = match sample_format {
             SampleFormat::F32 => build_typed_stream::<f32>(
@@ -110,6 +116,8 @@ impl AudioEngine {
                 Arc::clone(&core),
                 Arc::clone(&clock),
                 Arc::clone(&finished),
+                Arc::clone(&stream_healthy),
+                Arc::clone(&master_gain),
             )?,
             SampleFormat::I16 => build_typed_stream::<i16>(
                 &device,
@@ -119,6 +127,8 @@ impl AudioEngine {
                 Arc::clone(&core),
                 Arc::clone(&clock),
                 Arc::clone(&finished),
+                Arc::clone(&stream_healthy),
+                Arc::clone(&master_gain),
             )?,
             SampleFormat::U16 => build_typed_stream::<u16>(
                 &device,
@@ -128,6 +138,8 @@ impl AudioEngine {
                 Arc::clone(&core),
                 Arc::clone(&clock),
                 Arc::clone(&finished),
+                Arc::clone(&stream_healthy),
+                Arc::clone(&master_gain),
             )?,
             SampleFormat::I32 => build_typed_stream::<i32>(
                 &device,
@@ -137,6 +149,8 @@ impl AudioEngine {
                 Arc::clone(&core),
                 Arc::clone(&clock),
                 Arc::clone(&finished),
+                Arc::clone(&stream_healthy),
+                Arc::clone(&master_gain),
             )?,
             SampleFormat::F64 => build_typed_stream::<f64>(
                 &device,
@@ -146,6 +160,8 @@ impl AudioEngine {
                 Arc::clone(&core),
                 Arc::clone(&clock),
                 Arc::clone(&finished),
+                Arc::clone(&stream_healthy),
+                Arc::clone(&master_gain),
             )?,
             other => build_typed_stream::<f32>(
                 &device,
@@ -155,6 +171,8 @@ impl AudioEngine {
                 Arc::clone(&core),
                 Arc::clone(&clock),
                 Arc::clone(&finished),
+                Arc::clone(&stream_healthy),
+                Arc::clone(&master_gain),
             )
             .map_err(|e| {
                 AudioError::Stream(format!(
@@ -169,17 +187,46 @@ impl AudioEngine {
 
         Ok(Self {
             _stream: stream,
+            device_id,
             device_name,
             sample_rate,
             core,
             clock,
             finished,
+            stream_healthy,
+            master_gain,
         })
+    }
+
+    /// Returns the OS endpoint ID of the active output device (if available).
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
     }
 
     /// Returns the human-readable name of the active output device.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Returns `false` if the underlying WASAPI stream reported an error (e.g., USB/HDMI unplug).
+    pub fn is_healthy(&self) -> bool {
+        self.stream_healthy.load(Ordering::Acquire)
+    }
+
+    /// Sets lock-free backing-track output gain (clamped to `[0.0, 1.5]`; `1.0` = unity).
+    pub fn set_master_gain(&self, gain: f32) {
+        let sanitized = if gain.is_finite() {
+            gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        self.master_gain
+            .store(sanitized.to_bits(), Ordering::Release);
+    }
+
+    /// Returns the active backing-track output gain in `[0.0, 1.5]`.
+    pub fn master_gain(&self) -> f32 {
+        f32::from_bits(self.master_gain.load(Ordering::Acquire))
     }
 
     /// Returns the active output device's native sample rate in Hz.
@@ -198,23 +245,27 @@ impl AudioEngine {
 
     /// Installs an already-decoded, device-rate `Arc<DecodedAudio>` buffer with zero copying
     /// or blocking I/O (ideal for background async decoding and in-memory song caches).
+    /// Any previously loaded buffer is dropped outside the real-time playback lock.
     pub fn load_decoded(&mut self, decoded: Arc<DecodedAudio>) -> f64 {
-        let (duration_s, snap, is_fin) = {
+        let (duration_s, previous_track, snap, is_fin) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            let duration_s = core.load_track(decoded);
-            (duration_s, core.snapshot(), core.is_finished())
+            let (duration_s, previous_track) = core.load_track(decoded);
+            (duration_s, previous_track, core.snapshot(), core.is_finished())
         };
+        drop(previous_track);
         self.publish_state(snap, is_fin);
         duration_s
     }
 
-    /// Unloads the current track and returns the stream to silent stopped state.
+    /// Unloads the current track and returns the stream to silent stopped state,
+    /// dropping the previous PCM buffer outside the real-time lock.
     pub fn unload(&mut self) {
-        let (snap, is_fin) = {
+        let (previous_track, snap, is_fin) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            core.unload();
-            (core.snapshot(), core.is_finished())
+            let previous_track = core.unload();
+            (previous_track, core.snapshot(), core.is_finished())
         };
+        drop(previous_track);
         self.publish_state(snap, is_fin);
     }
 
@@ -300,8 +351,16 @@ fn select_output_device(
                 return Ok(matched.clone());
             }
 
-            // 2. Case-insensitive friendly-name substring match (e.g. "TD-07").
+            // 2. Exact case-insensitive friendly-name match.
             let pref_lower = pref.to_ascii_lowercase();
+            if let Some(matched) = all_devices
+                .iter()
+                .find(|dev| device_display_name(dev).to_ascii_lowercase() == pref_lower)
+            {
+                return Ok(matched.clone());
+            }
+
+            // 3. Case-insensitive friendly-name substring match (e.g. "TD-07").
             if let Some(matched) = all_devices
                 .into_iter()
                 .find(|dev| device_display_name(dev).to_ascii_lowercase().contains(&pref_lower))
@@ -315,6 +374,7 @@ fn select_output_device(
         .ok_or_else(|| AudioError::Device("no audio output device available".to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_typed_stream<T>(
     device: &Device,
     stream_config: StreamConfig,
@@ -323,10 +383,13 @@ fn build_typed_stream<T>(
     core: Arc<Mutex<PlaybackCore>>,
     clock: Arc<Mutex<AudioClockSnapshot>>,
     finished: Arc<AtomicBool>,
+    stream_healthy: Arc<AtomicBool>,
+    master_gain: Arc<AtomicU32>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
 {
+    let err_healthy = Arc::clone(&stream_healthy);
     device
         .build_output_stream(
             stream_config,
@@ -345,33 +408,45 @@ where
                 // Total latency ahead of the DAC after this buffer is submitted.
                 let wasapi_buffer_s =
                     playback_delay_s + (out_frames as f64 / sample_rate as f64);
+                let gain = f32::from_bits(master_gain.load(Ordering::Relaxed));
 
-                let (snap, is_fin) = {
-                    let mut guard = core.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.render_interleaved(
-                        out_frames,
-                        wasapi_buffer_s,
-                        now,
-                        |frame_idx, left, right| {
-                            let base = frame_idx * channels;
-                            if channels == 1 {
-                                let mono = (0.5 * (left + right)).clamp(-1.0, 1.0);
-                                data[base] = <T as Sample>::from_sample(mono);
-                            } else {
-                                data[base] = <T as Sample>::from_sample(left.clamp(-1.0, 1.0));
-                                data[base + 1] = <T as Sample>::from_sample(right.clamp(-1.0, 1.0));
-                                for ch in 2..channels {
-                                    data[base + ch] = <T as Sample>::EQUILIBRIUM;
-                                }
-                            }
-                        },
-                    )
+                let Ok(mut guard) = core.try_lock() else {
+                    // Never block the high-priority WASAPI audio callback on main-thread
+                    // transport transitions; emit clean silence for this buffer instead.
+                    for sample in data.iter_mut() {
+                        *sample = <T as Sample>::EQUILIBRIUM;
+                    }
+                    return;
                 };
 
-                *clock.lock().unwrap_or_else(|p| p.into_inner()) = snap;
+                let (snap, is_fin) = guard.render_interleaved(
+                    out_frames,
+                    wasapi_buffer_s,
+                    gain,
+                    now,
+                    |frame_idx, left, right| {
+                        let base = frame_idx * channels;
+                        if channels == 1 {
+                            let mono = (0.5 * (left + right)).clamp(-1.0, 1.0);
+                            data[base] = <T as Sample>::from_sample(mono);
+                        } else {
+                            data[base] = <T as Sample>::from_sample(left.clamp(-1.0, 1.0));
+                            data[base + 1] = <T as Sample>::from_sample(right.clamp(-1.0, 1.0));
+                            for ch in 2..channels {
+                                data[base + ch] = <T as Sample>::EQUILIBRIUM;
+                            }
+                        }
+                    },
+                );
+                drop(guard);
+
+                if let Ok(mut clock_guard) = clock.try_lock() {
+                    *clock_guard = snap;
+                }
                 finished.store(is_fin, Ordering::Release);
             },
             move |err| {
+                err_healthy.store(false, Ordering::Release);
                 eprintln!("bachsmith-audio output stream error: {err}");
             },
             None,

@@ -50,3 +50,8 @@ bachsmith-chart = { path = "src/bachsmith-chart" }
 bachsmith-midi = { path = "src/bachsmith-midi" }
 bachsmith-audio = { path = "src/bachsmith-audio" }
 bachsmith-gameplay = { path = "src/bachsmith-gameplay" }
+
+# Optimize third-party dependencies (Symphonia, Rubato, Signalsmith Stretch, Bevy) even in dev builds
+# so song decoding, resampling, slow-down DSP, and 60fps rendering stay snappy during local iteration.
+[profile.dev.package."*"]
+opt-level = 3

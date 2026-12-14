@@ -17,10 +17,12 @@ mod fx;
 mod hud;
 mod library;
 mod palette;
+mod settings;
 mod sheet_music;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
@@ -29,9 +31,10 @@ use bachsmith_audio::{
 };
 use bachsmith_chart::EffectiveChart;
 use bachsmith_core::{AudioClockSnapshot, CalibrationOffsets, LaneId, PadHitEvent};
-use bachsmith_gameplay::{filter_chart_lanes, GameplayState, TimingConfig};
+use bachsmith_gameplay::{filter_chart_lanes, GameplayState, NoteStatus, TimingConfig};
 use bachsmith_midi::{
     MidiConnectionState, MidiHitEvent, MidiInputPipeline, PadMappingConfig, WinMmMidiSource,
+    CALIBRATION_OFFSET_MAX_MS, CALIBRATION_OFFSET_MIN_MS,
 };
 use bevy::camera::{Hdr, OrthographicProjection, Projection, ScalingMode};
 use bevy::post_process::bloom::Bloom;
@@ -42,13 +45,16 @@ use bevy_vector_shapes::prelude::*;
 
 use crate::demo_bot::DemoBot;
 use crate::fx::FxState;
-use crate::hud::{HudButtonAction, HudDisplayState, SongBannerState};
+use crate::hud::{
+    HudButtonAction, HudDisplayState, SongBannerState, SongPickerEntry, MAX_SONG_PICKER_ROWS,
+};
 use crate::library::SongLibrary;
 use crate::palette::{
     lane_default_midi_note, lane_short_label, KickDisplayMode, LaneLayout, SheetDock,
     CLEAR_VOID_COLOR, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
-use crate::sheet_music::{note_staff_pos, note_uses_x_head, SheetScore};
+use crate::settings::AppSettings;
+use crate::sheet_music::{note_staff_pos, note_uses_x_head, SheetRenderScratch, SheetScore};
 
 /// Embedded 64x64 RGBA bytes of the Bachsmith 2026 neo-retro arcade app icon.
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
@@ -63,6 +69,21 @@ const DEMO_BOT_AUTO_REPLAY_DELAY_S: f32 = 4.5;
 
 /// Duration of the crisp "NOW PLAYING" transition banner after a song starts.
 const SONG_BANNER_DURATION_S: f32 = 1.9;
+
+/// Duration of the 3-2-1 unpause count-in (`1.5 s` -> 0.5 s per beat) so drummer can grab sticks.
+const UNPAUSE_COUNTDOWN_S: f32 = 1.5;
+
+/// Clickable Speed pill preset cycle (`1.00 -> 0.85 -> 0.75 -> 0.60 -> 0.50 -> 1.00`).
+const SPEED_PRESETS: [f64; 5] = [1.00, 0.85, 0.75, 0.60, 0.50];
+
+/// Active A–B practice loop markers (measure indices + exact song-time bounds).
+#[derive(Debug, Clone, Copy)]
+struct PracticeLoop {
+    a_measure_idx: usize,
+    a_time_s: f64,
+    b_measure_idx: Option<usize>,
+    b_time_s: Option<f64>,
+}
 
 /// Thread-safe Bevy `Resource` bridging the live WinMM TD-07KV MIDI pipeline (`Send`, `!Sync`).
 #[derive(Resource)]
@@ -83,52 +104,81 @@ impl MidiBridge {
     }
 }
 
-struct PendingAudioJob {
+/// Maximum number of decoded backing tracks retained in the in-memory LRU cache (~6 songs).
+const MAX_AUDIO_CACHE_ENTRIES: usize = 6;
+
+struct DecodeRequest {
+    generation: u64,
+    path: PathBuf,
+    sample_rate: u32,
+}
+
+struct DecodeResponse {
     generation: u64,
     cache_key: (PathBuf, u32),
+    result: Result<Arc<DecodedAudio>, String>,
+}
+
+struct PendingAudioJob {
+    generation: u64,
     start_song_time_s: f64,
-    playback_rate: f64,
-    rx: Mutex<mpsc::Receiver<Result<Arc<DecodedAudio>, String>>>,
 }
 
 enum AudioLoadRequest {
     /// Cache hit — track loaded & started immediately with 0 ms stall!
     LoadedInstant(AudioClockSnapshot),
-    /// Decoding & resampling on a background thread; main render loop stays at 60+ fps.
+    /// Decoding & resampling on the persistent background worker; render loop stays at 60+ fps.
     LoadingAsync,
     /// No audio output device available; caller should use synthetic wall-clock.
     FallbackSynth,
 }
 
 /// Bevy `Resource` owning the live `bachsmith-audio` WASAPI engine (`Send + Sync`),
-/// an in-memory `Arc<DecodedAudio>` session cache, and non-blocking async decode worker.
+/// a bounded LRU `Arc<DecodedAudio>` cache, and a single persistent background decode worker.
 #[derive(Resource)]
 struct AudioBridge {
     engine: Option<AudioEngine>,
     using_real_audio: bool,
-    cache: HashMap<(PathBuf, u32), Arc<DecodedAudio>>,
+    cache: HashMap<(PathBuf, u32), (Arc<DecodedAudio>, u64)>,
+    cache_lru_tick: u64,
     pending_job: Option<PendingAudioJob>,
-    load_generation: u64,
+    load_generation: Arc<AtomicU64>,
+    decode_tx: Mutex<mpsc::Sender<DecodeRequest>>,
+    decode_rx: Mutex<mpsc::Receiver<DecodeResponse>>,
 }
 
 impl AudioBridge {
-    fn new_preferring_td07() -> Self {
-        let engine = match AudioEngine::new(Some("TD-07")) {
-            Ok(engine) => Some(engine),
-            Err(first_err) => {
-                eprintln!(
-                    "bachsmith-render: AudioEngine::new(Some(\"TD-07\")) failed ({first_err}); trying default output device"
-                );
-                match AudioEngine::new(None) {
-                    Ok(engine) => Some(engine),
-                    Err(default_err) => {
-                        eprintln!(
-                            "bachsmith-render: no audio output device available ({default_err}); falling back to synthetic clock"
-                        );
-                        None
+    fn new_with_preference(preferred_device: Option<&str>) -> Self {
+        let engine = match preferred_device
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pref) => match AudioEngine::new(Some(pref)) {
+                Ok(engine) => Some(engine),
+                Err(first_err) => {
+                    eprintln!(
+                        "bachsmith-render: AudioEngine::new(Some(\"{pref}\")) failed ({first_err}); trying default output device"
+                    );
+                    AudioEngine::new(None).ok()
+                }
+            },
+            None => match AudioEngine::new(Some("TD-07")) {
+                Ok(engine) => Some(engine),
+                Err(first_err) => {
+                    eprintln!(
+                        "bachsmith-render: AudioEngine::new(Some(\"TD-07\")) failed ({first_err}); trying default output device"
+                    );
+                    match AudioEngine::new(None) {
+                        Ok(engine) => Some(engine),
+                        Err(default_err) => {
+                            eprintln!(
+                                "bachsmith-render: no audio output device available ({default_err}); falling back to synthetic clock"
+                            );
+                            None
+                        }
                     }
                 }
-            }
+            },
         };
 
         if let Some(ref eng) = engine {
@@ -139,12 +189,50 @@ impl AudioBridge {
             );
         }
 
+        let load_generation = Arc::new(AtomicU64::new(0));
+        let worker_gen = Arc::clone(&load_generation);
+        let (req_tx, req_rx) = mpsc::channel::<DecodeRequest>();
+        let (resp_tx, resp_rx) = mpsc::channel::<DecodeResponse>();
+
+        std::thread::Builder::new()
+            .name("bachsmith-audio-decode".to_string())
+            .spawn(move || {
+                while let Ok(mut req) = req_rx.recv() {
+                    // Coalesce queued rapid song switches: always jump straight to the newest request.
+                    while let Ok(newer) = req_rx.try_recv() {
+                        req = newer;
+                    }
+                    if req.generation != worker_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let cache_key = (req.path.clone(), req.sample_rate);
+                    let result = decode_and_resample(&req.path, req.sample_rate)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string());
+                    let _ = resp_tx.send(DecodeResponse {
+                        generation: req.generation,
+                        cache_key,
+                        result,
+                    });
+                }
+            })
+            .expect("failed to spawn persistent audio decode worker thread");
+
         Self {
             engine,
             using_real_audio: false,
             cache: HashMap::new(),
+            cache_lru_tick: 0,
             pending_job: None,
-            load_generation: 0,
+            load_generation,
+            decode_tx: Mutex::new(req_tx),
+            decode_rx: Mutex::new(resp_rx),
+        }
+    }
+
+    fn set_master_gain(&self, gain: f32) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.set_master_gain(gain);
         }
     }
 
@@ -152,12 +240,39 @@ impl AudioBridge {
         self.engine.as_ref().map(|e| e.device_name())
     }
 
+    #[allow(dead_code)]
+    fn device_id(&self) -> Option<&str> {
+        self.engine.as_ref().and_then(|e| e.device_id())
+    }
+
     fn is_loading(&self) -> bool {
         self.pending_job.is_some()
     }
 
+    fn next_generation(&self) -> u64 {
+        self.load_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn cache_insert_lru(&mut self, key: (PathBuf, u32), decoded: Arc<DecodedAudio>) {
+        self.cache_lru_tick = self.cache_lru_tick.wrapping_add(1);
+        let tick = self.cache_lru_tick;
+        self.cache.insert(key, (decoded, tick));
+        while self.cache.len() > MAX_AUDIO_CACHE_ENTRIES {
+            if let Some(oldest_key) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.cache.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn cancel_pending_and_unload(&mut self) {
-        self.load_generation = self.load_generation.wrapping_add(1);
+        self.next_generation();
         self.pending_job = None;
         if let Some(engine) = self.engine.as_mut() {
             engine.unload();
@@ -168,15 +283,14 @@ impl AudioBridge {
     /// Request loading `audio_path` without ever blocking Bevy's main render thread.
     ///
     /// - If already cached for `(path, device_sample_rate)`, loads in 0 ms via `Arc::clone`.
-    /// - Otherwise silences the active stream immediately and decodes/resamples on a worker thread.
+    /// - Otherwise silences the active stream immediately and dispatches to the persistent worker.
     fn request_load_and_start(
         &mut self,
         audio_path: &Path,
         start_song_time_s: f64,
         playback_rate: f64,
     ) -> AudioLoadRequest {
-        self.load_generation = self.load_generation.wrapping_add(1);
-        let generation = self.load_generation;
+        let generation = self.next_generation();
         self.pending_job = None;
 
         let Some(sample_rate) = self.engine.as_ref().map(|e| e.sample_rate()) else {
@@ -185,9 +299,12 @@ impl AudioBridge {
         };
 
         let cache_key = (audio_path.to_path_buf(), sample_rate);
-        if let Some(cached) = self.cache.get(&cache_key).cloned() {
+        if let Some((cached, tick)) = self.cache.get_mut(&cache_key) {
+            self.cache_lru_tick = self.cache_lru_tick.wrapping_add(1);
+            *tick = self.cache_lru_tick;
+            let decoded = Arc::clone(cached);
             if let Some(engine) = self.engine.as_mut() {
-                engine.load_decoded(cached);
+                engine.load_decoded(decoded);
                 engine.start(start_song_time_s, playback_rate);
                 self.using_real_audio = true;
                 return AudioLoadRequest::LoadedInstant(engine.snapshot());
@@ -200,55 +317,61 @@ impl AudioBridge {
         }
         self.using_real_audio = false;
 
-        let path_owned = audio_path.to_path_buf();
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("bachsmith-audio-decode".to_string())
-            .spawn(move || {
-                let res = decode_and_resample(&path_owned, sample_rate)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(res);
-            })
-            .expect("failed to spawn audio decode worker thread");
+        let req = DecodeRequest {
+            generation,
+            path: audio_path.to_path_buf(),
+            sample_rate,
+        };
+        let tx = self.decode_tx.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tx.send(req);
 
         self.pending_job = Some(PendingAudioJob {
             generation,
-            cache_key,
             start_song_time_s,
-            playback_rate,
-            rx: Mutex::new(rx),
         });
 
         AudioLoadRequest::LoadingAsync
     }
 
     /// Non-blocking per-frame poll for background audio decode completion.
-    fn poll_async_load(&mut self) -> Option<Result<AudioClockSnapshot, String>> {
-        let result = {
-            let job = self.pending_job.as_ref()?;
-            let rx = job.rx.lock().unwrap_or_else(|p| p.into_inner());
-            match rx.try_recv() {
-                Ok(res) => Some(res),
-                Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("audio decode worker disconnected".to_string()))
+    /// Applies the caller's latest `latest_playback_rate` so speed changes while loading take effect!
+    fn poll_async_load(
+        &mut self,
+        latest_playback_rate: f64,
+    ) -> Option<Result<AudioClockSnapshot, String>> {
+        let current_gen = self.load_generation.load(Ordering::Acquire);
+        let mut latest_match: Option<DecodeResponse> = None;
+        {
+            let rx = self.decode_rx.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                match rx.try_recv() {
+                    Ok(resp) => {
+                        if resp.generation == current_gen {
+                            latest_match = Some(resp);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.pending_job = None;
+                        self.using_real_audio = false;
+                        return Some(Err("audio decode worker disconnected".to_string()));
+                    }
                 }
             }
-        }?;
+        }
 
+        let resp = latest_match?;
         let job = self.pending_job.take()?;
-        if job.generation != self.load_generation {
-            // Superseded by a newer song switch — discard silently.
+        if job.generation != resp.generation {
             return None;
         }
 
-        match result {
+        match resp.result {
             Ok(decoded) => {
-                self.cache.insert(job.cache_key, Arc::clone(&decoded));
+                self.cache_insert_lru(resp.cache_key, Arc::clone(&decoded));
                 if let Some(engine) = self.engine.as_mut() {
                     engine.load_decoded(decoded);
-                    engine.start(job.start_song_time_s, job.playback_rate);
+                    engine.start(job.start_song_time_s, latest_playback_rate);
                     self.using_real_audio = true;
                     Some(Ok(engine.snapshot()))
                 } else {
@@ -262,7 +385,38 @@ impl AudioBridge {
         }
     }
 
-    /// Cycle through available audio output devices from `list_output_devices()`.
+    /// Attempt to recover automatically if the active WASAPI stream reported a device error
+    /// (e.g., USB TD-07 or HDMI TV unplugged mid-session). Returns `true` if a new stream opened.
+    fn recover_if_unhealthy(&mut self) -> bool {
+        let unhealthy = self.engine.as_ref().is_some_and(|e| !e.is_healthy());
+        if !unhealthy {
+            return false;
+        }
+        eprintln!("bachsmith-render: audio stream unhealthy (device disconnect?), attempting recovery");
+        let prev_gain = self.engine.as_ref().map(|e| e.master_gain()).unwrap_or(1.0);
+        self.next_generation();
+        self.pending_job = None;
+        self.using_real_audio = false;
+        self.engine = None;
+
+        if let Ok(new_engine) = AudioEngine::new(None) {
+            new_engine.set_master_gain(prev_gain);
+            let new_sr = new_engine.sample_rate();
+            self.cache.retain(|(_, sr), _| *sr == new_sr);
+            eprintln!(
+                "bachsmith-render: recovered audio output on '{}' @ {} Hz",
+                new_engine.device_name(),
+                new_sr
+            );
+            self.engine = Some(new_engine);
+            true
+        } else {
+            eprintln!("bachsmith-render: audio recovery failed; falling back to synthetic clock");
+            false
+        }
+    }
+
+    /// Cycle through available audio output devices by stable device ID from `list_output_devices()`.
     fn cycle_output_device(&mut self) -> bool {
         let devices = list_output_devices();
         if devices.is_empty() {
@@ -270,30 +424,46 @@ impl AudioBridge {
             return false;
         }
 
+        let current_id = self.device_id().map(str::to_string);
         let current_name = self.device_name().map(str::to_string);
-        if let Some(ref cur) = current_name {
-            if devices.len() == 1 && devices[0].name == *cur {
-                return false;
-            }
+        let prev_gain = self.engine.as_ref().map(|e| e.master_gain()).unwrap_or(1.0);
+
+        if devices.len() == 1
+            && (current_id.as_deref() == Some(devices[0].id.as_str())
+                || current_name.as_deref() == Some(devices[0].name.as_str()))
+        {
+            return false;
         }
 
-        let start_idx = next_output_device_start_idx(&devices, current_name.as_deref());
+        let start_idx =
+            next_output_device_start_idx(&devices, current_id.as_deref(), current_name.as_deref());
         for offset in 0..devices.len() {
             let candidate = &devices[(start_idx + offset) % devices.len()];
-            if let Some(ref cur) = current_name {
-                if candidate.name == *cur && devices.len() > 1 {
-                    break;
-                }
+            let is_current = current_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && id == candidate.id)
+                || (current_id.is_none()
+                    && current_name.as_deref() == Some(candidate.name.as_str()));
+            if is_current && devices.len() > 1 {
+                break;
             }
 
-            match AudioEngine::new(Some(&candidate.name)) {
+            let target = if !candidate.id.is_empty() {
+                candidate.id.as_str()
+            } else {
+                candidate.name.as_str()
+            };
+            match AudioEngine::new(Some(target)) {
                 Ok(new_engine) => {
+                    new_engine.set_master_gain(prev_gain);
+                    let new_sr = new_engine.sample_rate();
+                    self.cache.retain(|(_, sr), _| *sr == new_sr);
                     eprintln!(
                         "bachsmith-render: switched audio output to '{}' @ {} Hz",
                         new_engine.device_name(),
-                        new_engine.sample_rate()
+                        new_sr
                     );
-                    self.load_generation = self.load_generation.wrapping_add(1);
+                    self.next_generation();
                     self.pending_job = None;
                     self.engine = Some(new_engine);
                     self.using_real_audio = false;
@@ -314,10 +484,16 @@ impl AudioBridge {
 
 fn next_output_device_start_idx(
     devices: &[AudioDeviceInfo],
+    current_id: Option<&str>,
     current_name: Option<&str>,
 ) -> usize {
     if devices.is_empty() {
         return 0;
+    }
+    if let Some(cur_id) = current_id.filter(|s| !s.is_empty()) {
+        if let Some(idx) = devices.iter().position(|d| d.id == cur_id) {
+            return (idx + 1) % devices.len();
+        }
     }
     current_name
         .and_then(|cur| devices.iter().position(|d| d.name == cur))
@@ -347,6 +523,8 @@ fn inspect_imported_lanes(chart: &EffectiveChart) -> (Vec<LaneId>, [usize; LaneI
 #[derive(Resource)]
 struct GameSession {
     library: SongLibrary,
+    settings: AppSettings,
+    settings_path: PathBuf,
     song_index: usize,
     base_chart: EffectiveChart,
     imported_lanes: Vec<LaneId>,
@@ -354,15 +532,27 @@ struct GameSession {
     enabled_lanes: [bool; LaneId::COUNT],
     tracks_drawer_open: bool,
     drawer_cursor_idx: usize,
+    song_picker_open: bool,
+    song_picker_cursor: usize,
+    song_picker_entries: Vec<SongPickerEntry>,
+    practice_loop: Option<PracticeLoop>,
+    unpause_countdown_s: Option<f32>,
     song_banner: Option<SongBannerState>,
     gameplay: GameplayState,
     clock: AudioClockSnapshot,
     target_playback_rate: f64,
     user_paused: bool,
-    eof_tail_clock: Option<AudioClockSnapshot>,
     kick_mode: KickDisplayMode,
     sheet_dock: SheetDock,
     sheet_score: SheetScore,
+    /// Full-song note IDs corresponding 1:1 with `sheet_score` note indices (never truncated on live track toggles!).
+    sheet_note_ids: Vec<String>,
+    /// Mapping from `sheet_score` note index -> active `gameplay.note_statuses` index (if still in play).
+    sheet_to_gameplay_idx: Vec<Option<usize>>,
+    /// Per-note QA status mirror aligned 1:1 with `sheet_score` (preserves past hit/miss halos across live track toggles).
+    sheet_statuses: Vec<NoteStatus>,
+    /// Cached formatted sheet legend text (recomputed only on song switch or track toggle).
+    sheet_legend_text: String,
     layout: LaneLayout,
     demo_bot: DemoBot,
     auto_replay_timer_s: Option<f32>,
@@ -371,8 +561,17 @@ struct GameSession {
 }
 
 impl GameSession {
-    fn new(library: SongLibrary, audio: &mut AudioBridge) -> Self {
-        let song_index = library.default_index();
+    fn new(
+        library: SongLibrary,
+        audio: &mut AudioBridge,
+        settings: AppSettings,
+        settings_path: PathBuf,
+    ) -> Self {
+        let song_index = settings
+            .last_song_slug
+            .as_deref()
+            .and_then(|slug| library.index_of_slug(slug))
+            .unwrap_or_else(|| library.default_index());
         let entry = library
             .get(song_index)
             .expect("SongLibrary always contains at least 3 built-in synthetic fixtures");
@@ -385,16 +584,21 @@ impl GameSession {
         let filtered = filter_chart_lanes(&base_chart, &enabled_lanes);
 
         let mut gameplay =
-            GameplayState::new(filtered, TimingConfig::default(), CalibrationOffsets::default());
-        let kick_mode = KickDisplayMode::DedicatedColumn;
-        let sheet_dock = SheetDock::Right;
+            GameplayState::new(filtered, TimingConfig::default(), settings.calibration);
+        let kick_mode = settings.kick_mode;
+        let sheet_dock = settings.sheet_dock;
         let sheet_score = SheetScore::from_chart(&gameplay.chart);
+        let sheet_note_ids: Vec<String> = gameplay.chart.notes.iter().map(|n| n.id.clone()).collect();
+        let sheet_to_gameplay_idx: Vec<Option<usize>> = (0..sheet_note_ids.len()).map(Some).collect();
+        let sheet_statuses = vec![NoteStatus::Pending; sheet_note_ids.len()];
+        let sheet_legend_text = format_sheet_legend(&gameplay.chart);
         let layout = LaneLayout::compute_for_dock(&gameplay.active_lanes, kick_mode, sheet_dock);
-        let playback_rate = 1.0;
+        let playback_rate = settings.playback_rate;
         let start_s = gameplay.launch_start_song_time_s(playback_rate);
-        let demo_bot = DemoBot::new(&gameplay.chart, true);
+        let demo_bot = DemoBot::new(&gameplay.chart, settings.demo_bot_on_startup);
         let title = base_chart.song.title.clone();
         let track_count = imported_lanes.len();
+        audio.set_master_gain(settings.master_gain);
 
         let (clock, song_banner) = if let Some(path) = audio_path.as_deref() {
             match audio.request_load_and_start(path, start_s, playback_rate) {
@@ -492,8 +696,29 @@ impl GameSession {
             if is_synthetic { "synthetic" } else { "local" }
         );
 
+        let song_picker_entries: Vec<SongPickerEntry> = library
+            .entries()
+            .iter()
+            .enumerate()
+            .take(MAX_SONG_PICKER_ROWS)
+            .map(|(idx, e)| SongPickerEntry {
+                index: idx,
+                title: e.chart.song.title.clone(),
+                bpm: e
+                    .chart
+                    .tempo_map
+                    .first()
+                    .map(|tp| tp.bpm.round() as u32)
+                    .unwrap_or(120),
+                lane_count: e.chart.active_lanes.len(),
+                is_synthetic: e.is_synthetic,
+            })
+            .collect();
+
         Self {
             library,
+            settings,
+            settings_path,
             song_index,
             base_chart,
             imported_lanes,
@@ -501,21 +726,73 @@ impl GameSession {
             enabled_lanes,
             tracks_drawer_open: false,
             drawer_cursor_idx: 0,
+            song_picker_open: false,
+            song_picker_cursor: song_index.min(song_picker_entries.len().saturating_sub(1)),
+            song_picker_entries,
+            practice_loop: None,
+            unpause_countdown_s: None,
             song_banner,
             gameplay,
             clock,
             target_playback_rate: playback_rate,
             user_paused: false,
-            eof_tail_clock: None,
             kick_mode,
             sheet_dock,
             sheet_score,
+            sheet_note_ids,
+            sheet_to_gameplay_idx,
+            sheet_statuses,
+            sheet_legend_text,
             layout,
             demo_bot,
             auto_replay_timer_s: None,
             midi_scratch: Vec::with_capacity(64),
             hit_scratch: Vec::with_capacity(64),
         }
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.kick_mode = self.kick_mode;
+        self.settings.sheet_dock = self.sheet_dock;
+        self.settings.playback_rate = self.target_playback_rate;
+        self.settings.calibration = self.gameplay.calibration;
+        self.settings.demo_bot_on_startup = self.demo_bot.enabled;
+        if let Some(entry) = self.library.get(self.song_index) {
+            self.settings.last_song_slug = Some(entry.slug.clone());
+        }
+        if let Err(err) = self.settings.save_to_path(&self.settings_path) {
+            eprintln!("bachsmith-render: failed to save settings ({err})");
+        }
+    }
+
+    fn adjust_tv_offset_ms(&mut self, delta_ms: f64) {
+        let mut cal = self.gameplay.calibration;
+        cal.tv_visual_offset_ms = (cal.tv_visual_offset_ms + delta_ms)
+            .clamp(CALIBRATION_OFFSET_MIN_MS, CALIBRATION_OFFSET_MAX_MS);
+        self.gameplay.set_calibration(cal);
+        self.save_settings();
+    }
+
+    fn adjust_audio_offset_ms(&mut self, delta_ms: f64) {
+        let mut cal = self.gameplay.calibration;
+        cal.audio_hit_offset_ms = (cal.audio_hit_offset_ms + delta_ms)
+            .clamp(CALIBRATION_OFFSET_MIN_MS, CALIBRATION_OFFSET_MAX_MS);
+        self.gameplay.set_calibration(cal);
+        self.save_settings();
+    }
+
+    fn adjust_master_gain(&mut self, delta: f32, audio: &AudioBridge) {
+        let next = ((self.settings.master_gain + delta).clamp(0.0, 1.5) * 20.0).round() / 20.0;
+        self.settings.master_gain = next;
+        audio.set_master_gain(next);
+        self.save_settings();
+    }
+
+    fn reset_calibration_defaults(&mut self, audio: &AudioBridge) {
+        self.gameplay.set_calibration(CalibrationOffsets::default());
+        self.settings.master_gain = 1.0;
+        audio.set_master_gain(1.0);
+        self.save_settings();
     }
 
     fn switch_song(&mut self, index: usize, audio: &mut AudioBridge, fx: &mut FxState) {
@@ -533,8 +810,12 @@ impl GameSession {
 
         let playback_rate = self.target_playback_rate;
         let mut gameplay =
-            GameplayState::new(filtered, TimingConfig::default(), CalibrationOffsets::default());
+            GameplayState::new(filtered, self.gameplay.timing, self.gameplay.calibration);
         let sheet_score = SheetScore::from_chart(&gameplay.chart);
+        let sheet_note_ids: Vec<String> = gameplay.chart.notes.iter().map(|n| n.id.clone()).collect();
+        let sheet_to_gameplay_idx: Vec<Option<usize>> = (0..sheet_note_ids.len()).map(Some).collect();
+        let sheet_statuses = vec![NoteStatus::Pending; sheet_note_ids.len()];
+        let sheet_legend_text = format_sheet_legend(&gameplay.chart);
         let layout =
             LaneLayout::compute_for_dock(&gameplay.active_lanes, self.kick_mode, self.sheet_dock);
         let start_s = gameplay.launch_start_song_time_s(playback_rate);
@@ -641,25 +922,118 @@ impl GameSession {
         self.imported_lane_note_counts = imported_lane_note_counts;
         self.enabled_lanes = enabled_lanes;
         self.drawer_cursor_idx = 0;
+        self.song_picker_open = false;
+        self.song_picker_cursor = index.min(self.song_picker_entries.len().saturating_sub(1));
+        self.practice_loop = None;
+        self.unpause_countdown_s = None;
         self.song_banner = Some(banner);
         self.gameplay = gameplay;
         self.sheet_score = sheet_score;
+        self.sheet_note_ids = sheet_note_ids;
+        self.sheet_to_gameplay_idx = sheet_to_gameplay_idx;
+        self.sheet_statuses = sheet_statuses;
+        self.sheet_legend_text = sheet_legend_text;
         self.layout = layout;
         self.clock = clock;
         self.user_paused = false;
-        self.eof_tail_clock = None;
         self.auto_replay_timer_s = None;
         fx.clear();
+        self.save_settings();
+    }
+
+    /// Reload audio for the current song after an audio device switch WITHOUT losing enabled study tracks!
+    fn reload_audio_preserving_tracks(&mut self, audio: &mut AudioBridge, fx: &mut FxState) {
+        let saved_enabled = self.enabled_lanes;
+        let idx = self.song_index;
+        self.switch_song(idx, audio, fx);
+        self.enabled_lanes = saved_enabled;
+        let filtered = filter_chart_lanes(&self.base_chart, &self.enabled_lanes);
+        self.gameplay = GameplayState::new(filtered, self.gameplay.timing, self.gameplay.calibration);
+        self.gameplay.reset(self.clock.seek_epoch);
+        self.rebuild_sheet_full_from_current_tracks(false);
+        self.layout =
+            LaneLayout::compute_for_dock(&self.gameplay.active_lanes, self.kick_mode, self.sheet_dock);
+        self.demo_bot.rebuild_for_chart(&self.gameplay.chart);
+    }
+
+    /// Rebuild `sheet_score` from the FULL filtered chart (never truncated!) while preserving
+    /// past hit/miss QA statuses when toggling tracks live mid-song.
+    fn rebuild_sheet_full_from_current_tracks(&mut self, preserve_past_statuses: bool) {
+        let prev_status_by_id: HashMap<String, NoteStatus> = if preserve_past_statuses {
+            self.sync_sheet_statuses();
+            self.sheet_note_ids
+                .iter()
+                .cloned()
+                .zip(self.sheet_statuses.iter().copied())
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let full_filtered = filter_chart_lanes(&self.base_chart, &self.enabled_lanes);
+        let gameplay_id_to_idx: HashMap<&str, usize> = self
+            .gameplay
+            .chart
+            .notes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| (n.id.as_str(), idx))
+            .collect();
+
+        self.sheet_score = SheetScore::from_chart(&full_filtered);
+        self.sheet_legend_text = format_sheet_legend(&full_filtered);
+        self.sheet_note_ids = full_filtered.notes.iter().map(|n| n.id.clone()).collect();
+        self.sheet_to_gameplay_idx = self
+            .sheet_note_ids
+            .iter()
+            .map(|id| gameplay_id_to_idx.get(id.as_str()).copied())
+            .collect();
+        self.sheet_statuses = self
+            .sheet_note_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                if let Some(gp_idx) = self.sheet_to_gameplay_idx[i] {
+                    self.gameplay
+                        .note_statuses
+                        .get(gp_idx)
+                        .copied()
+                        .unwrap_or(NoteStatus::Pending)
+                } else {
+                    prev_status_by_id
+                        .get(id)
+                        .copied()
+                        .unwrap_or(NoteStatus::Skipped)
+                }
+            })
+            .collect();
+    }
+
+    fn sync_sheet_statuses(&mut self) {
+        for (sheet_idx, gp_opt) in self.sheet_to_gameplay_idx.iter().enumerate() {
+            if let Some(gp_idx) = *gp_opt {
+                if let Some(&st) = self.gameplay.note_statuses.get(gp_idx) {
+                    if let Some(dst) = self.sheet_statuses.get_mut(sheet_idx) {
+                        *dst = st;
+                    }
+                }
+            }
+        }
     }
 
     /// Apply current `enabled_lanes` filter live WITHOUT restarting or interrupting audio!
     fn apply_track_filter_live(&mut self, fx: &mut FxState) {
+        // If already on Summary screen, update active track toggles cleanly without wiping the finished score!
+        if self.gameplay.song_finished {
+            self.rebuild_sheet_full_from_current_tracks(true);
+            return;
+        }
         let now = Instant::now().max(self.clock.qpc_instant);
         let cur_song_s = self.clock.song_time_at(now, 0.100);
         let filtered = filter_chart_lanes(&self.base_chart, &self.enabled_lanes);
         self.gameplay
             .replace_chart_preserving_time(filtered, cur_song_s);
-        self.sheet_score = SheetScore::from_chart(&self.gameplay.chart);
+        self.rebuild_sheet_full_from_current_tracks(true);
         self.layout =
             LaneLayout::compute_for_dock(&self.gameplay.active_lanes, self.kick_mode, self.sheet_dock);
         self.demo_bot.rebuild_for_chart(&self.gameplay.chart);
@@ -703,10 +1077,11 @@ impl GameSession {
 
     fn restart(&mut self, audio: &mut AudioBridge, fx: &mut FxState) {
         self.user_paused = false;
-        self.eof_tail_clock = None;
+        self.unpause_countdown_s = None;
         let filtered = filter_chart_lanes(&self.base_chart, &self.enabled_lanes);
         self.gameplay =
-            GameplayState::new(filtered, TimingConfig::default(), CalibrationOffsets::default());
+            GameplayState::new(filtered, self.gameplay.timing, self.gameplay.calibration);
+        self.rebuild_sheet_full_from_current_tracks(false);
         self.layout =
             LaneLayout::compute_for_dock(&self.gameplay.active_lanes, self.kick_mode, self.sheet_dock);
         self.demo_bot.rebuild_for_chart(&self.gameplay.chart);
@@ -745,6 +1120,7 @@ impl GameSession {
             return;
         }
         self.target_playback_rate = clamped;
+        self.save_settings();
 
         if audio.using_real_audio {
             if let Some(engine) = audio.engine.as_mut() {
@@ -767,15 +1143,165 @@ impl GameSession {
         self.gameplay.tick(&self.clock, now, 0.0);
     }
 
+    /// Non-destructive seek to `target_song_time_s` with `pre_roll_s` lead-in so aliens descend visibly.
+    fn seek_to_song_time(
+        &mut self,
+        target_song_time_s: f64,
+        pre_roll_s: f64,
+        audio: &mut AudioBridge,
+        fx: &mut FxState,
+    ) {
+        if audio.is_loading() {
+            return;
+        }
+        let duration = self.base_chart.song.duration_s.max(0.5);
+        let clamped_target = target_song_time_s.clamp(0.0, (duration - 0.1).max(0.0));
+        let rate = self.target_playback_rate;
+        let min_launch = self.gameplay.launch_start_song_time_s(rate);
+        let start_s = (clamped_target - pre_roll_s.max(0.0) * rate).max(min_launch);
+
+        self.user_paused = false;
+        self.unpause_countdown_s = None;
+        self.auto_replay_timer_s = None;
+
+        // If `gameplay.chart` was previously truncated by a live track toggle, restore full filtered chart
+        // first so seeking backwards into earlier measures works cleanly!
+        let full_filtered = filter_chart_lanes(&self.base_chart, &self.enabled_lanes);
+        if self.gameplay.chart.notes.len() != full_filtered.notes.len() {
+            self.gameplay =
+                GameplayState::new(full_filtered, self.gameplay.timing, self.gameplay.calibration);
+            self.rebuild_sheet_full_from_current_tracks(false);
+        }
+
+        if audio.using_real_audio {
+            if let Some(engine) = audio.engine.as_mut() {
+                engine.start(start_s, rate);
+                let snap = engine.snapshot();
+                self.gameplay.seek_to(clamped_target, snap.seek_epoch);
+                self.demo_bot.rebuild_for_chart(&self.gameplay.chart);
+                self.clock = snap;
+                self.sync_sheet_statuses();
+                fx.clear();
+                return;
+            }
+        }
+
+        let new_epoch = self.clock.seek_epoch.saturating_add(1);
+        self.gameplay.seek_to(clamped_target, new_epoch);
+        self.demo_bot.rebuild_for_chart(&self.gameplay.chart);
+        self.clock = AudioClockSnapshot {
+            song_time_s: start_s,
+            qpc_instant: Instant::now(),
+            playback_rate: rate,
+            playing: true,
+            seek_epoch: new_epoch,
+        };
+        self.sync_sheet_statuses();
+        fx.clear();
+    }
+
+    /// Jump forward or backward by `delta_measures` using the engraved `SheetScore`.
+    fn jump_measures(&mut self, delta_measures: isize, audio: &mut AudioBridge, fx: &mut FxState) {
+        if self.sheet_score.measures.is_empty() || audio.is_loading() {
+            return;
+        }
+        let now = Instant::now().max(self.clock.qpc_instant);
+        let cur_t = self.clock.song_time_at(now, 0.100);
+        let (cur_m, _) = self.sheet_score.locate_time(cur_t);
+        let max_idx = self.sheet_score.measures.len() - 1;
+        let target_idx = (cur_m as isize + delta_measures).clamp(0, max_idx as isize) as usize;
+        let m = &self.sheet_score.measures[target_idx];
+        let label = m.measure_label.clone();
+        let target_t = m.start_s;
+        self.seek_to_song_time(target_t, 1.0, audio, fx);
+        fx.show_info_callout(format!("JUMP {label}"), "MEASURE");
+    }
+
+    /// Set Loop A (`[`) at the start of the current measure.
+    fn set_loop_a(&mut self, fx: &mut FxState) {
+        if self.sheet_score.measures.is_empty() {
+            return;
+        }
+        let now = Instant::now().max(self.clock.qpc_instant);
+        let cur_t = self.clock.song_time_at(now, 0.100);
+        let (m_idx, _) = self.sheet_score.locate_time(cur_t);
+        let m = &self.sheet_score.measures[m_idx];
+        self.practice_loop = Some(PracticeLoop {
+            a_measure_idx: m_idx,
+            a_time_s: m.start_s,
+            b_measure_idx: None,
+            b_time_s: None,
+        });
+        fx.show_info_callout(format!("LOOP A: {}", m.measure_label), "PRESS ] FOR B");
+    }
+
+    /// Set Loop B (`]`) at the end of the current measure (completing A–B loop) and jump to A.
+    fn set_loop_b(&mut self, audio: &mut AudioBridge, fx: &mut FxState) {
+        if self.sheet_score.measures.is_empty() {
+            return;
+        }
+        let now = Instant::now().max(self.clock.qpc_instant);
+        let cur_t = self.clock.song_time_at(now, 0.100);
+        let (m_idx, _) = self.sheet_score.locate_time(cur_t);
+        let Some(mut lp) = self.practice_loop else {
+            self.set_loop_a(fx);
+            return;
+        };
+        let b_idx = m_idx.max(lp.a_measure_idx);
+        let b_end_s = self.sheet_score.measures[b_idx].end_s;
+        lp.b_measure_idx = Some(b_idx);
+        lp.b_time_s = Some(b_end_s);
+        self.practice_loop = Some(lp);
+        let a_lbl = self.sheet_score.measures[lp.a_measure_idx]
+            .measure_label
+            .clone();
+        let b_lbl = self.sheet_score.measures[b_idx].measure_label.clone();
+        self.seek_to_song_time(lp.a_time_s, 1.0, audio, fx);
+        fx.show_info_callout(format!("LOOP {a_lbl}-{b_lbl}"), "ACTIVE (\\ TO CLEAR)");
+    }
+
+    fn clear_loop(&mut self, fx: &mut FxState) {
+        if self.practice_loop.take().is_some() {
+            fx.show_info_callout("LOOP CLEARED", "FULL SONG");
+        }
+    }
+
+    fn cycle_speed_preset(&mut self, audio: &mut AudioBridge) {
+        let cur = self.target_playback_rate;
+        let next = SPEED_PRESETS
+            .iter()
+            .copied()
+            .find(|&p| p < cur - 0.02)
+            .unwrap_or(SPEED_PRESETS[0]);
+        self.set_playback_rate(next, audio);
+    }
+
     fn toggle_pause(&mut self, audio: &mut AudioBridge) {
         if self.gameplay.song_finished || audio.is_loading() {
             return;
         }
-        self.user_paused = !self.user_paused;
+        // Pressing P/Esc during the 3-2-1 unpause count-in returns cleanly to Pause.
+        if self.unpause_countdown_s.is_some() {
+            self.unpause_countdown_s = None;
+            self.user_paused = true;
+            return;
+        }
 
+        if self.user_paused {
+            // Unpausing starts a crisp 1.5 s (3-2-1) visual count-in before resuming audio!
+            self.user_paused = false;
+            self.unpause_countdown_s = Some(UNPAUSE_COUNTDOWN_S);
+            return;
+        }
+
+        self.user_paused = true;
+        self.apply_transport_paused(true, audio);
+    }
+
+    fn apply_transport_paused(&mut self, paused: bool, audio: &mut AudioBridge) {
         if audio.using_real_audio {
             if let Some(engine) = audio.engine.as_mut() {
-                if self.user_paused {
+                if paused {
                     engine.pause();
                 } else {
                     engine.resume();
@@ -793,7 +1319,7 @@ impl GameSession {
         let cur_song = self.clock.song_time_at(now, 0.100);
         self.clock.song_time_s = cur_song;
         self.clock.qpc_instant = now;
-        self.clock.playing = !self.user_paused;
+        self.clock.playing = !paused;
         self.clock.seek_epoch = self.clock.seek_epoch.saturating_add(1);
         self.gameplay.tick(&self.clock, now, 0.0);
     }
@@ -802,19 +1328,28 @@ impl GameSession {
         self.kick_mode = self.kick_mode.toggled();
         self.layout =
             LaneLayout::compute_for_dock(&self.gameplay.active_lanes, self.kick_mode, self.sheet_dock);
+        self.save_settings();
     }
 
     fn set_sheet_dock(&mut self, dock: SheetDock) {
         self.sheet_dock = dock;
         self.layout =
             LaneLayout::compute_for_dock(&self.gameplay.active_lanes, self.kick_mode, self.sheet_dock);
+        self.save_settings();
     }
 }
 
 fn main() {
+    let settings_path = AppSettings::default_path();
+    let settings = AppSettings::load_from_path(&settings_path);
+    let initial_window_mode = if settings.fullscreen {
+        WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+    } else {
+        WindowMode::Windowed
+    };
     let library = SongLibrary::discover_default();
-    let mut audio = AudioBridge::new_preferring_td07();
-    let session = GameSession::new(library, &mut audio);
+    let mut audio = AudioBridge::new_with_preference(settings.audio_device_id.as_deref());
+    let session = GameSession::new(library, &mut audio, settings, settings_path);
 
     App::new()
         .insert_resource(ClearColor(CLEAR_VOID_COLOR))
@@ -822,6 +1357,7 @@ fn main() {
             primary_window: Some(Window {
                 title: "Bachsmith — 2026 Neo-Retro Drum Arcade".to_string(),
                 resolution: WindowResolution::new(1600, 900),
+                mode: initial_window_mode,
                 ..default()
             }),
             ..default()
@@ -832,6 +1368,7 @@ fn main() {
         .insert_resource(MidiBridge::new_td07_live())
         .init_resource::<FxState>()
         .init_resource::<HudDisplayState>()
+        .init_resource::<SheetRenderScratch>()
         .add_systems(Startup, (setup_camera, hud::setup_hud))
         .add_systems(
             Update,
@@ -843,6 +1380,7 @@ fn main() {
                 render_arena_and_fx,
                 hud::update_hud,
                 hud::update_track_controls_ui,
+                hud::update_song_picker_ui,
                 hud::update_sheet_chrome_ui,
             )
                 .chain(),
@@ -907,10 +1445,12 @@ fn setup_camera(mut commands: Commands) {
     ));
 }
 
-/// Handle mouse clicks on interactive HUD buttons (track pills, Study Tracks drawer, song arrows).
+/// Handle mouse clicks on interactive HUD buttons (track pills, Study Tracks drawer, Song Picker,
+/// top-bar pills, clickable timeline seek, Pause M7 calibration).
 #[allow(clippy::type_complexity, deprecated)]
 fn handle_ui_buttons(
     keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut audio: ResMut<AudioBridge>,
     mut session: ResMut<GameSession>,
     mut fx: ResMut<FxState>,
@@ -930,8 +1470,61 @@ fn handle_ui_buttons(
                 let next = session.library.next_index(session.song_index);
                 session.switch_song(next, &mut audio, &mut fx);
             }
+            HudButtonAction::ToggleSongPicker => {
+                session.song_picker_open = !session.song_picker_open;
+                if session.song_picker_open {
+                    session.tracks_drawer_open = false;
+                    session.song_picker_cursor = session
+                        .song_index
+                        .min(session.song_picker_entries.len().saturating_sub(1));
+                }
+            }
+            HudButtonAction::CloseSongPicker => {
+                session.song_picker_open = false;
+            }
+            HudButtonAction::SelectSong(idx) => {
+                session.song_picker_open = false;
+                session.switch_song(idx, &mut audio, &mut fx);
+            }
+            HudButtonAction::CycleSpeedPreset => {
+                session.cycle_speed_preset(&mut audio);
+            }
+            HudButtonAction::CycleAudioOutput => {
+                if audio.cycle_output_device() {
+                    session.settings.audio_device_id = audio.device_id().map(str::to_string);
+                    session.reload_audio_preserving_tracks(&mut audio, &mut fx);
+                }
+            }
+            HudButtonAction::ToggleKickMode => {
+                session.toggle_kick_mode();
+            }
+            HudButtonAction::ToggleDemoBot => {
+                session.demo_bot.enabled = !session.demo_bot.enabled;
+                if !session.demo_bot.enabled {
+                    session.auto_replay_timer_s = None;
+                }
+                session.save_settings();
+            }
+            HudButtonAction::ClearLoop => {
+                session.clear_loop(&mut fx);
+            }
+            HudButtonAction::SeekTimeline => {
+                if let Some(win) = windows.iter().next() {
+                    if let Some(pos) = win.cursor_position() {
+                        // Top stack is inset 24 px left/right; timeline adds 12 px horizontal margin => 36 px each side.
+                        let left_edge = 36.0;
+                        let span = (win.width() - 72.0).max(1.0);
+                        let ratio = ((pos.x - left_edge) / span).clamp(0.0, 1.0) as f64;
+                        let target_s = ratio * session.base_chart.song.duration_s;
+                        session.seek_to_song_time(target_s, 1.2, &mut audio, &mut fx);
+                    }
+                }
+            }
             HudButtonAction::ToggleTracksDrawer => {
                 session.tracks_drawer_open = !session.tracks_drawer_open;
+                if session.tracks_drawer_open {
+                    session.song_picker_open = false;
+                }
                 if session.drawer_cursor_idx >= session.imported_lanes.len() {
                     session.drawer_cursor_idx = 0;
                 }
@@ -963,6 +1556,26 @@ fn handle_ui_buttons(
             HudButtonAction::HideSheetDock => {
                 session.set_sheet_dock(SheetDock::Hidden);
             }
+            HudButtonAction::AdjustTvOffsetMs(delta) => {
+                session.adjust_tv_offset_ms(f64::from(delta));
+            }
+            HudButtonAction::AdjustAudioOffsetMs(delta) => {
+                session.adjust_audio_offset_ms(f64::from(delta));
+            }
+            HudButtonAction::AdjustVolumePct(delta_pct) => {
+                session.adjust_master_gain(delta_pct as f32 / 100.0, &audio);
+            }
+            HudButtonAction::ResetCalibrationDefaults => {
+                session.reset_calibration_defaults(&audio);
+            }
+            HudButtonAction::ResumeFromPause => {
+                if session.user_paused {
+                    session.toggle_pause(&mut audio);
+                }
+            }
+            HudButtonAction::RestartSong => {
+                session.restart(&mut audio, &mut fx);
+            }
         }
     }
 }
@@ -975,25 +1588,72 @@ fn handle_control_inputs(
     mut fx: ResMut<FxState>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
+    // Toggle Big-Screen Song Picker Drawer (`M`)
+    if keys.just_pressed(KeyCode::KeyM) {
+        session.song_picker_open = !session.song_picker_open;
+        if session.song_picker_open {
+            session.tracks_drawer_open = false;
+            session.song_picker_cursor = session
+                .song_index
+                .min(session.song_picker_entries.len().saturating_sub(1));
+        }
+        return;
+    }
+
     // Toggle Study Tracks Drawer (`T`)
     if keys.just_pressed(KeyCode::KeyT) {
         session.tracks_drawer_open = !session.tracks_drawer_open;
+        if session.tracks_drawer_open {
+            session.song_picker_open = false;
+        }
         if session.drawer_cursor_idx >= session.imported_lanes.len() {
             session.drawer_cursor_idx = 0;
         }
         return;
     }
 
-    // Fullscreen toggle works anytime
+    // Fullscreen toggle works anytime and persists to local settings
     if keys.just_pressed(KeyCode::F11) {
+        let mut is_fs = session.settings.fullscreen;
         for mut window in &mut windows {
             window.mode = match window.mode {
                 WindowMode::Windowed => {
+                    is_fs = true;
                     WindowMode::BorderlessFullscreen(MonitorSelection::Current)
                 }
-                _ => WindowMode::Windowed,
+                _ => {
+                    is_fs = false;
+                    WindowMode::Windowed
+                }
             };
         }
+        session.settings.fullscreen = is_fs;
+        session.save_settings();
+    }
+
+    // Song Picker Drawer keyboard navigation (`Up/Down`, `Enter/Space`, `Esc`)
+    if session.song_picker_open {
+        if keys.just_pressed(KeyCode::Escape) {
+            session.song_picker_open = false;
+            return;
+        }
+        let len = session.song_picker_entries.len();
+        if len > 0 {
+            if keys.just_pressed(KeyCode::ArrowUp) {
+                session.song_picker_cursor = (session.song_picker_cursor + len - 1) % len;
+            }
+            if keys.just_pressed(KeyCode::ArrowDown) {
+                session.song_picker_cursor = (session.song_picker_cursor + 1) % len;
+            }
+            if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
+                if let Some(entry) = session.song_picker_entries.get(session.song_picker_cursor) {
+                    let target_idx = entry.index;
+                    session.song_picker_open = false;
+                    session.switch_song(target_idx, &mut audio, &mut fx);
+                }
+            }
+        }
+        return;
     }
 
     // When Study Tracks Drawer is open, give it crisp keyboard control (`Up/Down`, `Space/Enter`, `S`, `A`, `Esc`)
@@ -1055,8 +1715,8 @@ fn handle_control_inputs(
     }
 
     if keys.just_pressed(KeyCode::KeyO) && audio.cycle_output_device() {
-        let idx = session.song_index;
-        session.switch_song(idx, &mut audio, &mut fx);
+        session.settings.audio_device_id = audio.device_id().map(str::to_string);
+        session.reload_audio_preserving_tracks(&mut audio, &mut fx);
     }
 
     if keys.just_pressed(KeyCode::KeyG) {
@@ -1072,13 +1732,50 @@ fn handle_control_inputs(
         session.set_sheet_dock(next);
     }
 
-    if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::BracketLeft) {
+    if keys.just_pressed(KeyCode::Minus) {
         let rate = session.target_playback_rate - 0.05;
         session.set_playback_rate(rate, &mut audio);
     }
-    if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::BracketRight) {
+    if keys.just_pressed(KeyCode::Equal) {
         let rate = session.target_playback_rate + 0.05;
         session.set_playback_rate(rate, &mut audio);
+    }
+
+    // Backing-track Volume (`ArrowUp` / `ArrowDown` when drawers closed)
+    if keys.just_pressed(KeyCode::ArrowUp) {
+        session.adjust_master_gain(0.10, &audio);
+        let pct = (session.settings.master_gain * 100.0).round() as i32;
+        fx.show_info_callout(format!("VOLUME {pct}%"), "BACKING TRACK");
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        session.adjust_master_gain(-0.10, &audio);
+        let pct = (session.settings.master_gain * 100.0).round() as i32;
+        fx.show_info_callout(format!("VOLUME {pct}%"), "BACKING TRACK");
+    }
+
+    // Measure Jump (`,` / `.` = -1 / +1 measure, `PageUp` / `PageDown` = -4 / +4 measures)
+    if keys.just_pressed(KeyCode::Comma) {
+        session.jump_measures(-1, &mut audio, &mut fx);
+    }
+    if keys.just_pressed(KeyCode::Period) {
+        session.jump_measures(1, &mut audio, &mut fx);
+    }
+    if keys.just_pressed(KeyCode::PageUp) {
+        session.jump_measures(-4, &mut audio, &mut fx);
+    }
+    if keys.just_pressed(KeyCode::PageDown) {
+        session.jump_measures(4, &mut audio, &mut fx);
+    }
+
+    // A–B Measure Loop (`[` = Set A, `]` = Set B, `\` = Clear Loop)
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        session.set_loop_a(&mut fx);
+    }
+    if keys.just_pressed(KeyCode::BracketRight) {
+        session.set_loop_b(&mut audio, &mut fx);
+    }
+    if keys.just_pressed(KeyCode::Backslash) {
+        session.clear_loop(&mut fx);
     }
 
     if keys.just_pressed(KeyCode::KeyB) {
@@ -1086,6 +1783,7 @@ fn handle_control_inputs(
         if !session.demo_bot.enabled {
             session.auto_replay_timer_s = None;
         }
+        session.save_settings();
     }
 
     if keys.just_pressed(KeyCode::KeyR) {
@@ -1110,8 +1808,13 @@ fn step_simulation(
     let dt_wall_s = time.delta_secs_f64().clamp(0.0, 0.1);
     let dt_wall_f32 = dt_wall_s as f32;
 
-    // 0. Poll non-blocking background audio decode worker!
-    if let Some(load_res) = audio.poll_async_load() {
+    // 0a. Auto-recover if the active WASAPI audio stream errored (e.g., USB/HDMI unplug).
+    if audio.recover_if_unhealthy() {
+        session.reload_audio_preserving_tracks(&mut audio, &mut fx);
+    }
+
+    // 0b. Poll non-blocking background audio decode worker (passing latest speed!).
+    if let Some(load_res) = audio.poll_async_load(session.target_playback_rate) {
         let title = session.base_chart.song.title.clone();
         let enabled_cnt = session
             .imported_lanes
@@ -1126,7 +1829,6 @@ fn step_simulation(
                 s.gameplay.reset(snap.seek_epoch);
                 s.demo_bot.rebuild_for_chart(&s.gameplay.chart);
                 s.clock = snap;
-                s.eof_tail_clock = None;
                 s.song_banner = Some(SongBannerState {
                     title,
                     subtitle: format!(
@@ -1167,6 +1869,15 @@ fn step_simulation(
         }
     }
 
+    // 0c. Advance 3-2-1 Unpause Count-In before resuming live audio playback!
+    if let Some(rem) = session.unpause_countdown_s.as_mut() {
+        *rem -= dt_wall_f32;
+        if *rem <= 0.0 {
+            session.unpause_countdown_s = None;
+            session.apply_transport_paused(false, &mut audio);
+        }
+    }
+
     // Advance & expire the non-blocking Song Transition Banner
     if let Some(banner) = &mut session.song_banner {
         if !banner.loading {
@@ -1189,26 +1900,8 @@ fn step_simulation(
         if let Some(engine) = audio.engine.as_mut() {
             let snap = engine.snapshot();
             let finished = engine.is_finished();
-            if finished && !snap.playing && !session.user_paused && !session.gameplay.song_finished
-            {
-                let tail_now = Instant::now();
-                let tail_copy = {
-                    let tail = session.eof_tail_clock.get_or_insert(AudioClockSnapshot {
-                        playing: true,
-                        qpc_instant: tail_now,
-                        ..snap
-                    });
-                    tail.song_time_s += tail.playback_rate * dt_wall_s;
-                    tail.qpc_instant = tail_now;
-                    *tail
-                };
-                session.clock = tail_copy;
-                (tail_copy, true)
-            } else {
-                session.eof_tail_clock = None;
-                session.clock = snap;
-                (snap, finished)
-            }
+            session.clock = snap;
+            (snap, finished)
         } else {
             let t = Instant::now();
             if session.clock.playing && !session.gameplay.song_finished {
@@ -1244,16 +1937,21 @@ fn step_simulation(
     };
 
     let mut human_hit_received = false;
-    let mut snare_replay_triggered = false;
+    let mut summary_pad_action: Option<LaneId> = None;
 
     for i in 0..session.midi_scratch.len() {
         let ev = session.midi_scratch[i];
         if let Ok(pad_hit) = PadHitEvent::try_from(ev) {
+            if session.tracks_drawer_open
+                || session.song_picker_open
+                || session.user_paused
+                || session.unpause_countdown_s.is_some()
+            {
+                continue;
+            }
             human_hit_received = true;
             if session.gameplay.song_finished {
-                if pad_hit.lane == LaneId::Snare {
-                    snare_replay_triggered = true;
-                }
+                summary_pad_action.get_or_insert(pad_hit.lane);
             } else if !is_loading_audio {
                 session.hit_scratch.push(pad_hit);
             }
@@ -1261,8 +1959,13 @@ fn step_simulation(
     }
     session.midi_scratch.clear();
 
-    // 2b. Collect keyboard drum pad hits (disabled while Study Tracks drawer owns keyboard focus)
-    if !session.tracks_drawer_open && !is_loading_audio {
+    // 2b. Collect keyboard drum pad hits (disabled while drawers, Pause, or 3-2-1 Count-In own focus)
+    if !session.tracks_drawer_open
+        && !session.song_picker_open
+        && !session.user_paused
+        && session.unpause_countdown_s.is_none()
+        && !is_loading_audio
+    {
         const KEY_PAD_BINDINGS: [(KeyCode, LaneId); 8] = [
             (KeyCode::KeyA, LaneId::HiHat),
             (KeyCode::KeyS, LaneId::Crash),
@@ -1277,9 +1980,7 @@ fn step_simulation(
             if keys.just_pressed(code) {
                 human_hit_received = true;
                 if session.gameplay.song_finished {
-                    if lane == LaneId::Snare {
-                        snare_replay_triggered = true;
-                    }
+                    summary_pad_action.get_or_insert(lane);
                 } else {
                     session.hit_scratch.push(PadHitEvent {
                         received_at: now,
@@ -1298,10 +1999,35 @@ fn step_simulation(
         session.auto_replay_timer_s = None;
     }
 
-    if snare_replay_triggered {
-        session.restart(&mut audio, &mut fx);
-        clock_copy = session.clock;
-        audio_finished = false;
+    // Hands-free Drum-Pad Summary Navigation (Snare=Replay, Crash=Next, Ride=Prev, HiHat=-5% & Replay)
+    if let Some(pad_lane) = summary_pad_action {
+        match pad_lane {
+            LaneId::Snare => {
+                session.restart(&mut audio, &mut fx);
+                clock_copy = session.clock;
+                audio_finished = false;
+            }
+            LaneId::Crash => {
+                let next = session.library.next_index(session.song_index);
+                session.switch_song(next, &mut audio, &mut fx);
+                clock_copy = session.clock;
+                audio_finished = false;
+            }
+            LaneId::Ride => {
+                let prev = session.library.prev_index(session.song_index);
+                session.switch_song(prev, &mut audio, &mut fx);
+                clock_copy = session.clock;
+                audio_finished = false;
+            }
+            LaneId::HiHat => {
+                let slower = session.target_playback_rate - 0.05;
+                session.set_playback_rate(slower, &mut audio);
+                session.restart(&mut audio, &mut fx);
+                clock_copy = session.clock;
+                audio_finished = false;
+            }
+            _ => {}
+        }
     }
 
     // 2c. Demo Bot auto-play hits (only for currently enabled tracks!)
@@ -1316,7 +2042,13 @@ fn step_simulation(
             ref mut hit_scratch,
             ..
         } = *session;
-        demo_bot.collect_hits(&gameplay.chart, &clock_copy, now, hit_scratch);
+        demo_bot.collect_hits(
+            &gameplay.chart,
+            &gameplay.note_statuses,
+            &clock_copy,
+            now,
+            hit_scratch,
+        );
     }
 
     session.hit_scratch.sort_by_key(|h| h.received_at);
@@ -1332,6 +2064,16 @@ fn step_simulation(
     session
         .gameplay
         .tick_with_audio_state(&clock_copy, now, dt_wall_s, audio_finished);
+
+    // 4b. A–B Measure Loop wrap-around when playhead crosses Loop B!
+    if let Some(lp) = session.practice_loop {
+        if let Some(b_end_s) = lp.b_time_s {
+            let cur_song_t = clock_copy.song_time_at(now, 0.100);
+            if clock_copy.playing && !is_loading_audio && cur_song_t >= b_end_s {
+                session.seek_to_song_time(lp.a_time_s, 1.0, &mut audio, &mut fx);
+            }
+        }
+    }
 
     // 5. Handle end-of-song auto-replay timer when Demo Bot is running unattended on TV
     if session.gameplay.song_finished {
@@ -1381,11 +2123,17 @@ fn step_simulation(
     hud_state.song_banner = session.song_banner.clone();
     hud_state.sheet_dock = session.sheet_dock;
     let (active_m_idx, _) = session.sheet_score.locate_time(snapshot.visual_song_time_s);
+    let total_printed_measures = session
+        .sheet_score
+        .measures
+        .last()
+        .map(|m| m.number.max(1))
+        .unwrap_or(1);
     if let Some(m) = session.sheet_score.measures.get(active_m_idx) {
         let m_lbl = if m.number == 0 {
             "Pickup".to_string()
         } else {
-            format!("M{}/{}", m.number, session.sheet_score.measures.len())
+            format!("M{}/{}", m.number, total_printed_measures)
         };
         hud_state.sheet_measure_label = format!(
             "SHEET QA | {m_lbl} | {} BPM | {}/{}",
@@ -1394,7 +2142,44 @@ fn step_simulation(
             m.time_sig_den
         );
     }
-    hud_state.sheet_legend_text = format_sheet_legend(&session.gameplay.chart);
+    session.sync_sheet_statuses();
+    hud_state.sheet_legend_text = session.sheet_legend_text.clone();
+    hud_state.calibration = session.gameplay.calibration;
+    hud_state.master_gain = session.settings.master_gain;
+    let song_dur = session.base_chart.song.duration_s.max(0.5);
+    if let Some(lp) = session.practice_loop {
+        let a_lbl = session
+            .sheet_score
+            .measures
+            .get(lp.a_measure_idx)
+            .map(|m| m.measure_label.as_str())
+            .unwrap_or("A");
+        if let (Some(b_idx), Some(b_t)) = (lp.b_measure_idx, lp.b_time_s) {
+            let b_lbl = session
+                .sheet_score
+                .measures
+                .get(b_idx)
+                .map(|m| m.measure_label.as_str())
+                .unwrap_or("B");
+            hud_state.loop_label = Some(format!("Loop {a_lbl}-{b_lbl} [\\]"));
+            hud_state.loop_bar_ratios = Some((
+                (lp.a_time_s / song_dur).clamp(0.0, 1.0) as f32,
+                (b_t / song_dur).clamp(0.0, 1.0) as f32,
+            ));
+        } else {
+            hud_state.loop_label = Some(format!("Loop {a_lbl}..?]"));
+            hud_state.loop_bar_ratios = None;
+        }
+    } else {
+        hud_state.loop_label = None;
+        hud_state.loop_bar_ratios = None;
+    }
+    hud_state.countdown_remaining_s = session.unpause_countdown_s;
+    hud_state.song_picker_open = session.song_picker_open;
+    hud_state.song_picker_cursor = session.song_picker_cursor;
+    if hud_state.song_picker_entries.len() != session.song_picker_entries.len() {
+        hud_state.song_picker_entries = session.song_picker_entries.clone();
+    }
     hud_state.auto_replay_remaining_s = session.auto_replay_timer_s;
     hud_state.input_status = format_input_status(&midi_connection_state, session.demo_bot.enabled);
     hud_state.snapshot = Some(snapshot);
@@ -1421,6 +2206,7 @@ fn render_arena_and_fx(
     session: Res<GameSession>,
     fx: Res<FxState>,
     hud_state: Res<HudDisplayState>,
+    mut sheet_scratch: ResMut<SheetRenderScratch>,
     mut camera_q: Query<&mut Transform, With<Camera2d>>,
     mut painter: ShapePainter,
 ) {
@@ -1441,11 +2227,12 @@ fn render_arena_and_fx(
     sheet_music::render_sheet_music_panel(
         &mut painter,
         &session.sheet_score,
-        &session.gameplay.note_statuses,
+        &session.sheet_statuses,
         snapshot.visual_song_time_s,
         session.sheet_dock,
         fx.camera_kick_y,
         time.elapsed_secs(),
+        &mut sheet_scratch,
     );
 }
 
@@ -1486,7 +2273,7 @@ fn format_sheet_legend(chart: &EffectiveChart) -> String {
     parts.join(" | ")
 }
 
-fn sample_src_for_lane<'a>(chart: &'a EffectiveChart, lane: LaneId) -> &'a str {
+fn sample_src_for_lane(chart: &EffectiveChart, lane: LaneId) -> &str {
     chart
         .notes
         .iter()

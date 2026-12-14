@@ -1,10 +1,11 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bachsmith_core::LaneId;
 
 use crate::schema::{
     Chart, ChartError, ChartOverrides, ChartWarning, EffectiveChart, EffectiveNote, LoadedChart,
     Note, NoteType, FORMAT_VERSION, LOW_CONFIDENCE_THRESHOLD, MIN_RECOMMENDED_PRE_ROLL_S,
+    ROLL_END_TOLERANCE_S,
 };
 use crate::validate::{
     canonical_note_cmp, normalize_zero, time_key_bits, validate_active_lanes_set,
@@ -109,18 +110,23 @@ pub fn merge_and_validate(
 
         // Step 2: Delete base notes listed in delete_note_ids (unknown IDs emit soft warning).
         if !ovr.delete_note_ids.is_empty() {
-            let mut deleted_ids: HashSet<String> = HashSet::new();
+            let existing_ids: HashSet<&str> =
+                working.iter().map(|(n, _)| n.id.as_str()).collect();
+            let mut to_delete: HashSet<&str> = HashSet::with_capacity(ovr.delete_note_ids.len());
             for del_id in &ovr.delete_note_ids {
-                let before_len = working.len();
-                working.retain(|(n, _)| n.id != *del_id);
-                if working.len() < before_len {
-                    deleted_ids.insert(del_id.clone());
-                } else if !deleted_ids.contains(del_id) {
+                if existing_ids.contains(del_id.as_str()) {
+                    to_delete.insert(del_id.as_str());
+                } else if !to_delete.contains(del_id.as_str()) {
                     override_warnings.push(ChartWarning::UnknownOverrideNoteId {
                         id: del_id.clone(),
                         field: "delete_note_ids",
                     });
                 }
+            }
+            if !to_delete.is_empty() {
+                let owned_delete: HashSet<String> =
+                    to_delete.into_iter().map(str::to_string).collect();
+                working.retain(|(n, _)| !owned_delete.contains(&n.id));
             }
         }
 
@@ -140,57 +146,74 @@ pub fn merge_and_validate(
         }
 
         // Step 3b: Apply shift_notes in listed order (overrides lane_remaps; unknown IDs warn).
-        for patch in &ovr.shift_notes {
-            if let Some((note, _)) = working.iter_mut().find(|(n, _)| n.id == patch.id) {
-                note.time_s += patch.time_delta_s;
-                if !note.time_s.is_finite() {
-                    return Err(ChartError::NonFiniteNoteTime {
-                        note_id: note.id.clone(),
-                        time_s: note.time_s,
+        if !ovr.shift_notes.is_empty() {
+            let id_to_idx: HashMap<String, usize> = working
+                .iter()
+                .enumerate()
+                .map(|(idx, (n, _))| (n.id.clone(), idx))
+                .collect();
+
+            for patch in &ovr.shift_notes {
+                if let Some(&idx) = id_to_idx.get(&patch.id) {
+                    let (note, _) = &mut working[idx];
+                    note.time_s += patch.time_delta_s;
+                    if !note.time_s.is_finite() {
+                        return Err(ChartError::NonFiniteNoteTime {
+                            note_id: note.id.clone(),
+                            time_s: note.time_s,
+                        });
+                    }
+                    if let Some(lane) = patch.lane {
+                        note.lane = lane;
+                    }
+                    match patch.note_type {
+                        Some(NoteType::Hit) => {
+                            note.note_type = NoteType::Hit;
+                            // Clearing duration_s when converting Roll -> Hit if patch.duration_s is None;
+                            // if Some(d) was supplied alongside Hit, validation below rejects it.
+                            note.duration_s = patch.duration_s;
+                        }
+                        Some(NoteType::Roll) => {
+                            note.note_type = NoteType::Roll;
+                            if patch.duration_s.is_some() {
+                                note.duration_s = patch.duration_s;
+                            }
+                        }
+                        None => {
+                            if patch.duration_s.is_some() {
+                                note.duration_s = patch.duration_s;
+                            }
+                        }
+                    }
+                    if let Some(art) = patch.articulation {
+                        note.articulation = Some(art);
+                    }
+                    validate_note_type_and_duration(
+                        &note.id,
+                        note.time_s,
+                        note.note_type,
+                        note.duration_s,
+                        song_duration_s,
+                    )?;
+                } else {
+                    override_warnings.push(ChartWarning::UnknownOverrideNoteId {
+                        id: patch.id.clone(),
+                        field: "shift_notes",
                     });
                 }
-                if let Some(lane) = patch.lane {
-                    note.lane = lane;
-                }
-                match patch.note_type {
-                    Some(NoteType::Hit) => {
-                        note.note_type = NoteType::Hit;
-                        // Clearing duration_s when converting Roll -> Hit if patch.duration_s is None;
-                        // if Some(d) was supplied alongside Hit, validation below rejects it.
-                        note.duration_s = patch.duration_s;
-                    }
-                    Some(NoteType::Roll) => {
-                        note.note_type = NoteType::Roll;
-                        if patch.duration_s.is_some() {
-                            note.duration_s = patch.duration_s;
-                        }
-                    }
-                    None => {
-                        if patch.duration_s.is_some() {
-                            note.duration_s = patch.duration_s;
-                        }
-                    }
-                }
-                if let Some(art) = patch.articulation {
-                    note.articulation = Some(art);
-                }
-                validate_note_type_and_duration(
-                    &note.id,
-                    note.time_s,
-                    note.note_type,
-                    note.duration_s,
-                    song_duration_s,
-                )?;
-            } else {
-                override_warnings.push(ChartWarning::UnknownOverrideNoteId {
-                    id: patch.id.clone(),
-                    field: "shift_notes",
-                });
             }
         }
 
-        // Re-verify roll bounds for any remaining base notes shifted by shift_ranges.
+        // Re-verify note time & roll bounds for any remaining base notes shifted by shift_ranges/shift_notes.
+        let max_note_time_s = song_duration_s + ROLL_END_TOLERANCE_S;
         for (note, _) in &working {
+            if note.time_s > max_note_time_s {
+                return Err(ChartError::NoteTimeOutOfRange {
+                    note_id: note.id.clone(),
+                    time_s: note.time_s,
+                    duration_s: song_duration_s,
+                });
+            }
             validate_note_type_and_duration(
                 &note.id,
                 note.time_s,

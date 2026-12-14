@@ -68,12 +68,14 @@ pub fn select_preferred_port(
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
+    let n = needle.as_bytes();
+    if n.is_empty() {
         return true;
     }
     haystack
-        .to_ascii_lowercase()
-        .contains(&needle.to_ascii_lowercase())
+        .as_bytes()
+        .windows(n.len())
+        .any(|window| window.eq_ignore_ascii_case(n))
 }
 
 /// Live WinMM USB MIDI input source with QPC callback stamping, lock-free `rtrb` SPSC
@@ -168,7 +170,9 @@ impl WinMmMidiSource {
     /// Returns `Ok(true)` if connected, `Ok(false)` if no matching port is currently attached.
     pub fn try_connect_now(&mut self) -> Result<bool, MidiError> {
         if self.connection.is_some() {
+            // Honor mandatory Windows USB PnP settle delay before reopening WinMM handle.
             self.disconnect();
+            return Ok(false);
         }
 
         let mut midi_in =
@@ -271,7 +275,7 @@ impl WinMmMidiSource {
 
         let due = self
             .last_poll
-            .map_or(true, |last| last.elapsed() >= self.poll_interval);
+            .is_none_or(|last| last.elapsed() >= self.poll_interval);
         if !due {
             return;
         }

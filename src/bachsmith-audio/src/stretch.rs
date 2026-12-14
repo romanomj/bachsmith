@@ -63,6 +63,7 @@ pub(crate) struct PlaybackCore {
     seek_epoch: u64,
     song_time_s: f64,
     last_qpc: Instant,
+    last_wasapi_buffer_s: f64,
 
     // Mode-specific cursors.
     using_stretch: bool,
@@ -109,6 +110,7 @@ impl PlaybackCore {
             seek_epoch: 0,
             song_time_s: 0.0,
             last_qpc: Instant::now(),
+            last_wasapi_buffer_s: 0.0,
             using_stretch: false,
             direct_cursor: 0,
             stretch_frac_cursor: 0.0,
@@ -140,14 +142,19 @@ impl PlaybackCore {
         }
     }
 
-    /// Installs a pre-decoded track and resets transport to stopped at `0.0 s`.
-    pub(crate) fn load_track(&mut self, track: Arc<DecodedAudio>) -> f64 {
+    /// Installs a pre-decoded track, resets transport to stopped at `0.0 s`, and returns
+    /// `(duration_s, previous_track)` so the caller can drop any previous PCM buffer outside locks.
+    pub(crate) fn load_track(
+        &mut self,
+        track: Arc<DecodedAudio>,
+    ) -> (f64, Option<Arc<DecodedAudio>>) {
         let duration_s = track.duration_s;
-        self.track = Some(track);
+        let previous = self.track.replace(track);
         self.playing = false;
         self.finished = false;
         self.song_time_s = 0.0;
         self.last_qpc = Instant::now();
+        self.last_wasapi_buffer_s = 0.0;
         self.direct_cursor = 0;
         self.stretch_frac_cursor = 0.0;
         self.stretch_int_cursor = 0;
@@ -155,16 +162,18 @@ impl PlaybackCore {
         self.flush_pos = 0;
         self.stretch.0.reset();
         self.seek_epoch += 1;
-        duration_s
+        (duration_s, previous)
     }
 
-    /// Unloads the current track and resets transport to stopped silence.
-    pub(crate) fn unload(&mut self) {
-        self.track = None;
+    /// Unloads the current track, resets transport to stopped silence, and returns the
+    /// removed buffer so the caller can drop it outside locks.
+    pub(crate) fn unload(&mut self) -> Option<Arc<DecodedAudio>> {
+        let previous = self.track.take();
         self.playing = false;
         self.finished = false;
         self.song_time_s = 0.0;
         self.last_qpc = Instant::now();
+        self.last_wasapi_buffer_s = 0.0;
         self.direct_cursor = 0;
         self.stretch_frac_cursor = 0.0;
         self.stretch_int_cursor = 0;
@@ -172,12 +181,27 @@ impl PlaybackCore {
         self.flush_pos = 0;
         self.stretch.0.reset();
         self.seek_epoch += 1;
+        previous
     }
 
     /// Starts (or seeks & starts) playback at `start_song_time_s` (may be negative for
     /// pre-roll) and `playback_rate` (clamped to `[0.5, 1.0]`).
     pub(crate) fn start(&mut self, start_song_time_s: f64, playback_rate: f64) {
-        let rate = playback_rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE);
+        let start_t = if start_song_time_s.is_finite() {
+            start_song_time_s
+        } else {
+            0.0
+        };
+        let raw_rate = if playback_rate.is_finite() {
+            playback_rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+        } else {
+            1.0
+        };
+        let rate = if raw_rate >= DIRECT_RATE_THRESHOLD {
+            1.0
+        } else {
+            raw_rate
+        };
         self.playback_rate = rate;
         self.seek_epoch += 1;
         self.last_qpc = Instant::now();
@@ -187,13 +211,13 @@ impl PlaybackCore {
         let Some(track) = self.track.as_ref() else {
             self.playing = false;
             self.finished = true;
-            self.song_time_s = start_song_time_s;
+            self.song_time_s = start_t;
             return;
         };
 
         let duration_s = track.duration_s;
         let track_len = track.left.len();
-        if track_len == 0 || start_song_time_s >= duration_s {
+        if track_len == 0 || start_t >= duration_s {
             self.playing = false;
             self.finished = true;
             self.song_time_s = duration_s;
@@ -204,15 +228,15 @@ impl PlaybackCore {
 
         self.finished = false;
         self.playing = true;
-        self.song_time_s = start_song_time_s;
+        self.song_time_s = start_t;
 
         if rate >= DIRECT_RATE_THRESHOLD {
             self.using_stretch = false;
             self.stretch.0.reset();
-            self.direct_cursor = (start_song_time_s * self.sample_rate as f64).round() as i64;
+            self.direct_cursor = (start_t * self.sample_rate as f64).round() as i64;
         } else {
             self.using_stretch = true;
-            self.reposition_stretch(start_song_time_s, rate);
+            self.reposition_stretch(start_t, rate);
         }
     }
 
@@ -235,7 +259,15 @@ impl PlaybackCore {
     /// Changes the tempo multiplier (`[0.5, 1.0]`), smoothly switching between direct PCM
     /// playback (`>= 0.999`) and `ssstretch` slow-down (`< 0.999`) as needed.
     pub(crate) fn set_playback_rate(&mut self, rate: f64) {
-        let new_rate = rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE);
+        if !rate.is_finite() {
+            return;
+        }
+        let clamped = rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE);
+        let new_rate = if clamped >= DIRECT_RATE_THRESHOLD {
+            1.0
+        } else {
+            clamped
+        };
         if (new_rate - self.playback_rate).abs() < 1e-6 {
             return;
         }
@@ -289,15 +321,16 @@ impl PlaybackCore {
             }
         }
 
-        self.song_time_s = cur_t;
+        self.song_time_s = cur_t - new_rate * self.last_wasapi_buffer_s;
     }
 
-    /// Renders `out_frames` stereo `f32` frames and invokes `write_frame(frame_idx, left, right)`
-    /// for each frame. Performs zero heap allocations.
+    /// Renders `out_frames` stereo `f32` frames scaled by `master_gain` and invokes
+    /// `write_frame(frame_idx, left, right)` for each frame. Performs zero heap allocations.
     pub(crate) fn render_interleaved<F>(
         &mut self,
         out_frames: usize,
         wasapi_buffer_s: f64,
+        master_gain: f32,
         now: Instant,
         mut write_frame: F,
     ) -> (AudioClockSnapshot, bool)
@@ -316,13 +349,22 @@ impl PlaybackCore {
             return (self.snapshot(), self.finished);
         }
 
+        let gain = if master_gain.is_finite() {
+            master_gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
         let max_chunk = self.out_left.len();
         let mut frame_offset = 0;
         while frame_offset < out_frames {
             let chunk = (out_frames - frame_offset).min(max_chunk);
             self.render_chunk_into_scratch(chunk);
             for i in 0..chunk {
-                write_frame(frame_offset + i, self.out_left[i], self.out_right[i]);
+                write_frame(
+                    frame_offset + i,
+                    self.out_left[i] * gain,
+                    self.out_right[i] * gain,
+                );
             }
             frame_offset += chunk;
         }
@@ -341,7 +383,7 @@ impl PlaybackCore {
         now: Instant,
     ) -> (AudioClockSnapshot, bool) {
         let out_frames = out_left.len().min(out_right.len());
-        self.render_interleaved(out_frames, wasapi_buffer_s, now, |idx, l, r| {
+        self.render_interleaved(out_frames, wasapi_buffer_s, 1.0, now, |idx, l, r| {
             out_left[idx] = l;
             out_right[idx] = r;
         })
@@ -640,13 +682,18 @@ impl PlaybackCore {
     fn update_clock_after_render(&mut self, wasapi_buffer_s: f64, now: Instant) {
         let sr = self.sample_rate as f64;
         let rate = self.playback_rate;
+        self.last_wasapi_buffer_s = if wasapi_buffer_s.is_finite() && wasapi_buffer_s >= 0.0 {
+            wasapi_buffer_s
+        } else {
+            0.0
+        };
 
         let computed_song_time_s = if !self.using_stretch {
-            (self.direct_cursor as f64 / sr) - rate * wasapi_buffer_s
+            (self.direct_cursor as f64 / sr) - rate * self.last_wasapi_buffer_s
         } else {
             let output_latency_s = self.output_latency_samples as f64 / sr;
             (self.stretch_frac_cursor - self.input_latency_samples as f64) / sr
-                - rate * (output_latency_s + wasapi_buffer_s)
+                - rate * (output_latency_s + self.last_wasapi_buffer_s)
         };
 
         let (track_len, duration_s) = match self.track.as_ref() {
@@ -876,5 +923,46 @@ mod tests {
         assert!(!core.snapshot().playing);
         let (l_after, r_after) = render_wall_seconds(&mut core, 0.1, 480, &mut now);
         assert!(l_after.iter().all(|&s| s == 0.0) && r_after.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn non_finite_inputs_are_sanitized_and_master_gain_scales_output() {
+        let sr = 48_000;
+        let track = Arc::new(make_sine_track(sr, 1.0));
+        let mut core = PlaybackCore::new(sr);
+        let (dur, prev) = core.load_track(Arc::clone(&track));
+        assert!((dur - 1.0).abs() < 1e-6);
+        assert!(prev.is_none());
+
+        // Non-finite start/rate should fall back safely instead of entering FFI with NaN.
+        core.start(f64::NAN, f64::INFINITY);
+        let snap = core.snapshot();
+        assert!(snap.playing);
+        assert_eq!(snap.song_time_s, 0.0);
+        assert_eq!(snap.playback_rate, 1.0);
+
+        core.set_playback_rate(f64::NAN);
+        assert_eq!(core.snapshot().playback_rate, 1.0);
+
+        // Verify master_gain scales rendered samples cleanly.
+        let mut out_l = vec![0.0f32; 256];
+        let mut out_r = vec![0.0f32; 256];
+        core.render_interleaved(256, 0.015, 0.5, Instant::now(), |i, l, r| {
+            out_l[i] = l;
+            out_r[i] = r;
+        });
+        for i in 0..256 {
+            assert!((out_l[i] - track.left[i] * 0.5).abs() < 1e-6);
+            assert!((out_r[i] - track.right[i] * 0.5).abs() < 1e-6);
+        }
+
+        // Changing rate with non-zero WASAPI buffer does not jump song_time_s forward by buffer length.
+        let t_before = core.snapshot().song_time_s;
+        core.set_playback_rate(0.75);
+        let t_after = core.snapshot().song_time_s;
+        assert!(
+            (t_after - t_before).abs() <= 0.006,
+            "song_time_s jumped across rate change: before={t_before:.4} after={t_after:.4}"
+        );
     }
 }

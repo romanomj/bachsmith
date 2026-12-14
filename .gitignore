@@ -36,7 +36,12 @@ songs/*
 scratch/
 *.pdf
 *.mov
+bachsmith.settings.json
 
 # Rust build artifacts
 target/
 *.pdb
+
+# Python bytecode
+__pycache__/
+*.py[cod]

@@ -208,21 +208,24 @@ impl RawMidiEvent {
     }
 
     /// True for Note On with velocity > 0 (Note On velocity 0 is MIDI Note Off).
+    /// Requires a complete 3-byte MIDI message.
     #[inline]
     pub const fn is_note_on(self) -> bool {
-        self.message_type() == 0x90 && self.data2 > 0
+        self.len >= 3 && self.message_type() == 0x90 && self.data2 > 0
     }
 
     /// True for Note Off or Note On with velocity 0.
     #[inline]
     pub const fn is_note_off(self) -> bool {
-        self.message_type() == 0x80 || (self.message_type() == 0x90 && self.data2 == 0)
+        self.len >= 3
+            && (self.message_type() == 0x80
+                || (self.message_type() == 0x90 && self.data2 == 0))
     }
 
-    /// True for Control Change (`0xB0..=0xBF`).
+    /// True for Control Change (`0xB0..=0xBF`). Requires a complete 3-byte MIDI message.
     #[inline]
     pub const fn is_control_change(self) -> bool {
-        self.message_type() == 0xB0
+        self.len >= 3 && self.message_type() == 0xB0
     }
 
     /// True for CC4 (Foot Controller, used by Roland TD-07 hi-hat pedal position `0..=90`).

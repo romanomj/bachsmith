@@ -51,10 +51,19 @@ fn find_rc_exe() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
         .collect();
     versions.sort();
+    let arch_dir = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
+    };
     for ver in versions.into_iter().rev() {
-        let candidate = ver.join("x64").join("rc.exe");
+        let candidate = ver.join(arch_dir).join("rc.exe");
         if candidate.is_file() {
             return Some(candidate);
+        }
+        let fallback = ver.join("x64").join("rc.exe");
+        if fallback.is_file() {
+            return Some(fallback);
         }
     }
     None

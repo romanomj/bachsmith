@@ -14,6 +14,11 @@ use crate::palette::{
     KickDisplayMode, LaneLayout, LASER_WHITE_CORE,
 };
 
+/// Upper bounds on active transient particle pools so dense rolls never cause unbounded allocations.
+const MAX_SHARDS: usize = 256;
+const MAX_STREAKS: usize = 256;
+const MAX_RINGS: usize = 64;
+
 #[derive(Debug, Clone)]
 struct LaserBeamFx {
     start: Vec2,
@@ -325,26 +330,43 @@ impl FxState {
                 self.impact_pulse = (self.impact_pulse + 0.35).min(1.0);
                 self.camera_kick_y = (self.camera_kick_y - 1.5).clamp(-6.5, 0.0);
 
-                let x = layout.lane_x(*lane).unwrap_or(layout.center_x());
-                self.lasers.push(LaserBeamFx {
-                    start: Vec2::new(x, BLASTER_Y + 32.0),
-                    end: Vec2::new(x, IMPACT_Y + 18.0),
-                    lane: *lane,
-                    thickness: 5.8,
-                    age_s: 0.0,
-                    duration_s: 0.12,
-                });
-                self.rings.push(BlastRingFx {
-                    center: Vec2::new(x, IMPACT_Y + 18.0),
-                    start_radius: 16.0,
-                    end_radius: 84.0,
-                    sides: Some(6.0),
-                    color_rgb: (3.1, 2.6, 0.55),
-                    thickness: 3.2,
-                    age_s: 0.0,
-                    duration_s: 0.22,
-                });
-                self.spawn_streaks(Vec2::new(x, IMPACT_Y + 18.0), (3.1, 2.6, 0.55), 6, 1.0);
+                if *lane == LaneId::Kick && kick_mode == KickDisplayMode::GroundShockwave {
+                    let cx = layout.center_x();
+                    self.ground_emitter_flash = 0.92;
+                    self.shockwaves.push(GroundShockwaveFx {
+                        left_x: layout.playfield_left_x + 12.0,
+                        right_x: layout.playfield_right_x - 12.0,
+                        start_y: DECK_Y + 18.0,
+                        end_y: IMPACT_Y + 48.0,
+                        color_rgb: (3.1, 2.4, 0.55),
+                        age_s: 0.0,
+                        duration_s: 0.22,
+                    });
+                    self.spawn_streaks(Vec2::new(cx, IMPACT_Y + 18.0), (3.1, 2.4, 0.55), 6, 1.0);
+                } else {
+                    let x = layout.lane_x(*lane).unwrap_or(layout.center_x());
+                    self.lasers.push(LaserBeamFx {
+                        start: Vec2::new(x, BLASTER_Y + 32.0),
+                        end: Vec2::new(x, IMPACT_Y + 18.0),
+                        lane: *lane,
+                        thickness: 5.8,
+                        age_s: 0.0,
+                        duration_s: 0.12,
+                    });
+                    if self.rings.len() < MAX_RINGS {
+                        self.rings.push(BlastRingFx {
+                            center: Vec2::new(x, IMPACT_Y + 18.0),
+                            start_radius: 16.0,
+                            end_radius: 84.0,
+                            sides: Some(6.0),
+                            color_rgb: (3.1, 2.6, 0.55),
+                            thickness: 3.2,
+                            age_s: 0.0,
+                            duration_s: 0.22,
+                        });
+                    }
+                    self.spawn_streaks(Vec2::new(x, IMPACT_Y + 18.0), (3.1, 2.6, 0.55), 6, 1.0);
+                }
             }
             GameplayEvent::ChordAccent { lanes } => {
                 self.camera_kick_y = (self.camera_kick_y - 4.8).clamp(-7.5, 0.0);
@@ -433,6 +455,16 @@ impl FxState {
         }
     }
 
+    pub fn show_info_callout(&mut self, text: impl Into<String>, subtext: &'static str) {
+        self.callout = Some(TierCallout {
+            text: text.into(),
+            subtext,
+            color: Color::srgb(0.45, 0.96, 1.0),
+            age_s: 0.0,
+            duration_s: 0.72,
+        });
+    }
+
     fn set_tier_callout(&mut self, tier: HitTier) {
         let (text, subtext, color) = match tier {
             HitTier::Perfect => ("PERFECT", "+100", Color::srgb(0.38, 0.98, 1.0)),
@@ -458,7 +490,9 @@ impl FxState {
         speed_scale: f32,
         use_amber_spark: bool,
     ) {
-        for i in 0..count {
+        let budget = MAX_SHARDS.saturating_sub(self.shards.len());
+        let spawn_n = count.min(budget);
+        for i in 0..spawn_n {
             let frac = self.next_rand();
             let base_angle = (i as f32 / count.max(1) as f32) * TAU + (frac - 0.5) * 0.42;
             let speed = (180.0 + frac * 260.0) * speed_scale;
@@ -496,7 +530,9 @@ impl FxState {
         count: usize,
         speed_scale: f32,
     ) {
-        for i in 0..count {
+        let budget = MAX_STREAKS.saturating_sub(self.streaks.len());
+        let spawn_n = count.min(budget);
+        for i in 0..spawn_n {
             let frac = self.next_rand();
             let angle = (i as f32 / count.max(1) as f32) * TAU + (frac - 0.5) * 0.55;
             let speed = (340.0 + frac * 380.0) * speed_scale;

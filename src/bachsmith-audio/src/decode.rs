@@ -57,7 +57,7 @@ pub fn decode_and_resample(path: &Path, target_sr: u32) -> Result<DecodedAudio, 
         )
         .map_err(|e| AudioError::Decode(format!("failed to probe {}: {e}", path.display())))?;
 
-    let (track_id, audio_params) = {
+    let (track_id, audio_params, est_frames) = {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or_else(|| AudioError::Decode("no audio track found in media file".to_string()))?;
@@ -69,7 +69,7 @@ pub fn decode_and_resample(path: &Path, target_sr: u32) -> Result<DecodedAudio, 
                 AudioError::Decode("selected track has no audio codec parameters".to_string())
             })?
             .clone();
-        (track.id, audio_params)
+        (track.id, audio_params, track.num_frames)
     };
 
     let mut decoder = symphonia::default::get_codecs()
@@ -77,8 +77,13 @@ pub fn decode_and_resample(path: &Path, target_sr: u32) -> Result<DecodedAudio, 
         .map_err(|e| AudioError::Decode(format!("failed to create audio decoder: {e}")))?;
 
     let mut source_sr: Option<u32> = audio_params.sample_rate;
-    let mut left: Vec<f32> = Vec::new();
-    let mut right: Vec<f32> = Vec::new();
+    // Cap pre-allocation to ~30 minutes @ 48 kHz so malformed container headers cannot trigger OOM.
+    const MAX_PRERESERVE_FRAMES: usize = 48_000 * 60 * 30;
+    let initial_cap = est_frames
+        .map(|n| (n as usize).min(MAX_PRERESERVE_FRAMES))
+        .unwrap_or(0);
+    let mut left: Vec<f32> = Vec::with_capacity(initial_cap);
+    let mut right: Vec<f32> = Vec::with_capacity(initial_cap);
     let mut planar_scratch: Vec<Vec<f32>> = Vec::new();
 
     loop {
@@ -161,6 +166,8 @@ pub fn decode_and_resample(path: &Path, target_sr: u32) -> Result<DecodedAudio, 
     }
 
     if source_sr == target_sr {
+        left.shrink_to_fit();
+        right.shrink_to_fit();
         let duration_s = left.len() as f64 / target_sr as f64;
         return Ok(DecodedAudio {
             sample_rate: target_sr,
@@ -208,6 +215,8 @@ fn resample_stereo(
     let mut out_right = iter.next().unwrap_or_default();
     out_left.truncate(produced);
     out_right.truncate(produced);
+    out_left.shrink_to_fit();
+    out_right.shrink_to_fit();
 
     let duration_s = out_left.len() as f64 / target_sr as f64;
     Ok(DecodedAudio {

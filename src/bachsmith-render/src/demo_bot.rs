@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use bachsmith_chart::{EffectiveChart, NoteType};
 use bachsmith_core::{AudioClockSnapshot, PadHitEvent};
+use bachsmith_gameplay::NoteStatus;
 
 use crate::palette::lane_default_midi_note;
 
@@ -102,10 +103,11 @@ impl DemoBot {
         }
     }
 
-    /// Generate any `PadHitEvent`s due at `now` for the active `chart` and `clock`.
+    /// Generate any `PadHitEvent`s due at `now` for the active `chart`, `note_statuses`, and `clock`.
     pub fn collect_hits(
         &mut self,
         chart: &EffectiveChart,
+        note_statuses: &[NoteStatus],
         clock: &AudioClockSnapshot,
         now: Instant,
         out: &mut Vec<PadHitEvent>,
@@ -125,8 +127,18 @@ impl DemoBot {
             if plan.intentional_miss {
                 continue;
             }
+            let status = note_statuses.get(idx).copied().unwrap_or(NoteStatus::Pending);
+            if status.is_resolved() {
+                plan.fired_onset = true;
+                continue;
+            }
 
             if !plan.fired_onset {
+                if matches!(status, NoteStatus::ActiveRoll { .. }) {
+                    plan.fired_onset = true;
+                    plan.next_roll_pulse_song_s = t_now_song + r * 0.085;
+                    continue;
+                }
                 let trigger_song_s = note.effective_time_s + r * (plan.target_error_ms / 1000.0);
                 // If toggled ON mid-song, skip ancient notes more than 0.65 s behind us
                 if t_now_song - trigger_song_s > 0.65 * r {
@@ -205,7 +217,13 @@ mod tests {
                 let now = base_instant + Duration::from_secs_f64(elapsed_wall_s);
 
                 hits.clear();
-                bot.collect_hits(&gameplay.chart, &clock, now, &mut hits);
+                bot.collect_hits(
+                    &gameplay.chart,
+                    &gameplay.note_statuses,
+                    &clock,
+                    now,
+                    &mut hits,
+                );
                 for hit in hits.drain(..) {
                     gameplay.process_hit(hit, &clock);
                 }

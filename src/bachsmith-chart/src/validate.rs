@@ -48,7 +48,7 @@ pub(crate) fn is_valid_note_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Returns `true` iff `ts` matches `^[1-9][0-9]*/(1|2|4|8|16|32)$`.
+/// Returns `true` iff `ts` matches `^[1-9][0-9]*/(1|2|4|8|16|32)$` with numerator in `1..=32`.
 pub(crate) fn is_valid_time_signature(ts: &str) -> bool {
     let Some((num, den)) = ts.split_once('/') else {
         return false;
@@ -63,7 +63,10 @@ pub(crate) fn is_valid_time_signature(ts: &str) -> bool {
     if !bytes.iter().all(u8::is_ascii_digit) {
         return false;
     }
-    matches!(den, "1" | "2" | "4" | "8" | "16" | "32")
+    let Ok(num_val) = num.parse::<u32>() else {
+        return false;
+    };
+    (1..=32).contains(&num_val) && matches!(den, "1" | "2" | "4" | "8" | "16" | "32")
 }
 
 /// Validate that `song.audio_file` is a safe relative POSIX path with a supported audio extension.
@@ -76,6 +79,12 @@ pub fn validate_audio_file_path(audio_file: &str) -> Result<(), ChartError> {
         return Err(ChartError::UnsafeAudioPath {
             audio_file: audio_file.to_string(),
             reason: "path must not be empty",
+        });
+    }
+    if audio_file != audio_file.trim() {
+        return Err(ChartError::UnsafeAudioPath {
+            audio_file: audio_file.to_string(),
+            reason: "path must not have leading or trailing whitespace",
         });
     }
     if audio_file.contains('\0') {
@@ -121,6 +130,12 @@ pub fn validate_audio_file_path(audio_file: &str) -> Result<(), ChartError> {
             return Err(ChartError::UnsafeAudioPath {
                 audio_file: audio_file.to_string(),
                 reason: "parent directory traversal '..' is not allowed",
+            });
+        }
+        if seg == "." {
+            return Err(ChartError::UnsafeAudioPath {
+                audio_file: audio_file.to_string(),
+                reason: "current-directory '.' segments are not allowed",
             });
         }
         last_segment = seg;
@@ -300,10 +315,13 @@ pub fn validate_chart(chart: &Chart) -> Result<Vec<ChartWarning>, ChartError> {
     // Validate tempo_map points and strict monotonicity.
     let mut prev_tempo_time: Option<f64> = None;
     for (index, tp) in chart.timing.tempo_map.iter().enumerate() {
-        if !tp.time_s.is_finite() || tp.time_s < 0.0 {
+        if !tp.time_s.is_finite() || tp.time_s < 0.0 || tp.time_s > chart.song.duration_s {
             return Err(ChartError::InvalidTempoPoint {
                 index,
-                reason: format!("time_s ({}) must be finite and >= 0.0", tp.time_s),
+                reason: format!(
+                    "time_s ({}) must be finite and within [0.0, {}]",
+                    tp.time_s, chart.song.duration_s
+                ),
             });
         }
         if let Some(prev) = prev_tempo_time {

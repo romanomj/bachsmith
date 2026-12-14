@@ -21,6 +21,24 @@ use crate::palette::{
     VIRTUAL_WIDTH,
 };
 
+const STAR_COUNT: usize = 84;
+
+/// Deterministic compile-time starfield coordinates `(hx, hy)` in `[0.0, 1.0)` (zero per-frame `sin()` hash).
+const STAR_COORDS: [(f32, f32); STAR_COUNT] = {
+    let mut coords = [(0.0f32, 0.0f32); STAR_COUNT];
+    let mut state: u64 = 0x5EED_BAC5_2026_0001;
+    let mut i = 0;
+    while i < STAR_COUNT {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let hx = ((state >> 40) as f32) / 16_777_216.0;
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let hy = ((state >> 40) as f32) / 16_777_216.0;
+        coords[i] = (hx, hy);
+        i += 1;
+    }
+    coords
+};
+
 /// Render the entire 2026 Neo-Retro Arcade stage & transient FX.
 pub fn render_playfield(
     painter: &mut ShapePainter,
@@ -97,11 +115,8 @@ fn draw_cosmic_backdrop(
         1.0
     };
 
-    const STAR_COUNT: usize = 84;
-    for i in 0..STAR_COUNT {
+    for (i, &(hx, hy)) in STAR_COORDS.iter().enumerate() {
         let f = i as f32;
-        let hx = ((f * 127.1 + 311.7).sin() * 43758.5453).fract().abs();
-        let hy = ((f * 269.5 + 183.3).sin() * 29481.2341).fract().abs();
         let layer = i % 3;
         let base_speed = match layer {
             0 => 10.0,
@@ -387,12 +402,18 @@ fn draw_lane_troughs_and_impact_zone(
 }
 
 /// Luminous horizontal tether bars linking simultaneous multi-pad aliens.
+/// Groups simultaneous hits into a single `min_x..=max_x` bar per chord (no stacked overlapping lines).
 fn draw_simultaneous_tethers(
     painter: &mut ShapePainter,
     aliens: &[AlienSnapshot],
     layout: &LaneLayout,
 ) {
-    for i in 0..aliens.len() {
+    let mut visited = [false; 64];
+    let limit = aliens.len().min(visited.len());
+    for i in 0..limit {
+        if visited[i] {
+            continue;
+        }
         let a = aliens[i];
         if !matches!(a.status, NoteStatus::Pending) || layout.is_ground_shockwave_lane(a.lane) {
             continue;
@@ -400,26 +421,42 @@ fn draw_simultaneous_tethers(
         let Some(ax) = layout.lane_x(a.lane) else {
             continue;
         };
-        for b in &aliens[(i + 1)..] {
-            if !matches!(b.status, NoteStatus::Pending) || layout.is_ground_shockwave_lane(b.lane) {
+        let mut min_x = ax;
+        let mut max_x = ax;
+        let mut prog_sum = a.progress;
+        let mut count = 1usize;
+        visited[i] = true;
+
+        for (j, b) in aliens.iter().enumerate().take(limit).skip(i + 1) {
+            if visited[j]
+                || !matches!(b.status, NoteStatus::Pending)
+                || layout.is_ground_shockwave_lane(b.lane)
+            {
                 continue;
             }
             if (a.progress - b.progress).abs() <= 0.008 {
-                let Some(bx) = layout.lane_x(b.lane) else {
-                    continue;
-                };
-                let y = progress_to_y((a.progress + b.progress) * 0.5);
-                if y > SPAWN_Y + 15.0 {
-                    continue;
+                if let Some(bx) = layout.lane_x(b.lane) {
+                    min_x = min_x.min(bx);
+                    max_x = max_x.max(bx);
+                    prog_sum += b.progress;
+                    count += 1;
+                    visited[j] = true;
                 }
-                painter.reset();
-                painter.thickness = 2.6;
-                painter.set_color(Color::linear_rgba(1.5, 2.0, 2.8, 0.45));
-                painter.line(Vec3::new(ax, y, 0.0), Vec3::new(bx, y, 0.0));
-                painter.thickness = 1.1;
-                painter.set_color(Color::linear_rgba(3.0, 3.2, 3.6, 0.72));
-                painter.line(Vec3::new(ax, y, 0.2), Vec3::new(bx, y, 0.2));
             }
+        }
+
+        if count >= 2 && (max_x - min_x) > 1.0 {
+            let y = progress_to_y(prog_sum / count as f32);
+            if y > SPAWN_Y + 15.0 {
+                continue;
+            }
+            painter.reset();
+            painter.thickness = 2.6;
+            painter.set_color(Color::linear_rgba(1.5, 2.0, 2.8, 0.45));
+            painter.line(Vec3::new(min_x, y, 0.0), Vec3::new(max_x, y, 0.0));
+            painter.thickness = 1.1;
+            painter.set_color(Color::linear_rgba(3.0, 3.2, 3.6, 0.72));
+            painter.line(Vec3::new(min_x, y, 0.2), Vec3::new(max_x, y, 0.2));
         }
     }
 }
@@ -440,7 +477,14 @@ fn draw_aliens(
         }
 
         if layout.is_ground_shockwave_lane(alien.lane) {
-            draw_ground_shockwave_kick_alien(painter, alien, layout, head_y, elapsed_s);
+            draw_ground_shockwave_kick_alien(
+                painter,
+                alien,
+                layout,
+                head_y,
+                descent_span,
+                elapsed_s,
+            );
             continue;
         }
 
@@ -503,16 +547,51 @@ fn draw_ground_shockwave_kick_alien(
     painter: &mut ShapePainter,
     alien: &AlienSnapshot,
     layout: &LaneLayout,
-    y: f32,
+    head_y: f32,
+    descent_span: f32,
     elapsed_s: f32,
 ) {
+    let active_roll = matches!(alien.status, NoteStatus::ActiveRoll { .. });
+    let y = if active_roll {
+        head_y.max(IMPACT_Y + 8.0)
+    } else {
+        head_y
+    };
+
+    let left_x = layout.playfield_left_x + 20.0;
+    let right_x = layout.playfield_right_x - 20.0;
+    let width = (right_x - left_x).max(120.0);
+    let cx = layout.center_x();
+
+    // Support `NoteType::Roll` in GroundShockwave mode with a full-width glowing plasma curtain!
+    if alien.note_type == NoteType::Roll && alien.roll_tail_progress > 0.0 {
+        let tail_len = (alien.roll_tail_progress * descent_span).max(30.0);
+        let top_y = (head_y + tail_len).min(SPAWN_Y + 25.0);
+        if top_y > y + 4.0 {
+            let mid_y = (y + top_y) * 0.5;
+            let seg_h = top_y - y;
+            let roll_pulse = if active_roll {
+                1.15 + 0.25 * (elapsed_s * 24.0).sin()
+            } else {
+                0.92 + 0.08 * (elapsed_s * 10.0).sin()
+            };
+            painter.reset();
+            painter.hollow = false;
+            painter.set_translation(Vec3::new(cx, mid_y, 8.2));
+            painter.set_color(lane_body_fill(LaneId::Kick, if active_roll { 0.42 } else { 0.26 }));
+            painter.rect(Vec2::new(width - 12.0, seg_h));
+            painter.reset();
+            painter.thickness = if active_roll { 3.4 } else { 2.4 };
+            painter.set_color(lane_hdr_color(LaneId::Kick, 1.0 * roll_pulse, 0.85));
+            painter.line(Vec3::new(left_x + 6.0, y, 8.5), Vec3::new(left_x + 6.0, top_y, 8.5));
+            painter.line(Vec3::new(right_x - 6.0, y, 8.5), Vec3::new(right_x - 6.0, top_y, 8.5));
+        }
+    }
+
     if y > SPAWN_Y + 30.0 {
         return;
     }
     let pulse = 0.92 + 0.12 * (elapsed_s * 10.0 + alien.note_index as f32).sin();
-    let left_x = layout.playfield_left_x + 20.0;
-    let right_x = layout.playfield_right_x - 20.0;
-    let width = (right_x - left_x).max(120.0);
 
     // Subtle upward exhaust trail above the sweeper bar
     for step in 1..=2 {
@@ -528,7 +607,6 @@ fn draw_ground_shockwave_kick_alien(
     }
 
     // Dark ceramic armored hull ribbon
-    let cx = layout.center_x();
     painter.reset();
     painter.hollow = false;
     painter.set_translation(Vec3::new(cx, y, 10.8));

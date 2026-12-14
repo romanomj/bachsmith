@@ -521,6 +521,8 @@ dependencies = [
  "bachsmith-midi",
  "bevy",
  "bevy_vector_shapes",
+ "serde",
+ "serde_json",
  "winit",
 ]
 

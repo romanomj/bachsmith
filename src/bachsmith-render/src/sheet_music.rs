@@ -268,6 +268,13 @@ pub struct BeamGroup {
 pub struct SheetMeasure {
     /// 1-based printed measure number (`0` for anacrusis/pickup before `tempo_map[0]`).
     pub number: usize,
+    /// Pre-formatted vector label (`"P"` or `"M1"`, `"M2"`, ...) to avoid per-frame allocations.
+    pub measure_label: String,
+    /// Pre-formatted tempo label (`"=130"`) when `show_tempo_mark` is true.
+    pub tempo_label: Option<String>,
+    /// Pre-formatted time signature numerator/denominator strings.
+    pub time_sig_num_str: String,
+    pub time_sig_den_str: String,
     pub start_s: f64,
     /// Actual wall-aligned song time where the next measure starts (may include a fermata hold).
     pub end_s: f64,
@@ -278,14 +285,25 @@ pub struct SheetMeasure {
     pub time_sig_den: u32,
     pub beats_per_measure: f64,
     pub show_time_sig: bool,
+    #[allow(dead_code)]
     pub show_tempo_mark: bool,
     /// True when this bar absorbs a trailing fermata/count-off hold before a mid-song tempo change.
     pub has_fermata_hold: bool,
+    /// Fractional bar position (`0.25..=0.85`) where a fermata hold begins easing (generalizes 3/4, 4/4, etc.).
+    pub fermata_hold_frac: f64,
     /// True when a section thin-thin double barline should be drawn at the right edge of this bar.
     pub section_double_bar: bool,
     pub chords: Vec<SheetChord>,
     pub rests: Vec<SheetRest>,
     pub beams: Vec<BeamGroup>,
+}
+
+/// Reusable per-frame scratch buffers for [`render_sheet_music_panel`] (zero per-frame heap allocs).
+#[derive(Resource, Default)]
+pub struct SheetRenderScratch {
+    chord_xs: Vec<f32>,
+    chord_stem_ends: Vec<f32>,
+    chord_beamed: Vec<bool>,
 }
 
 /// Complete pre-engraved score for the active [`EffectiveChart`].
@@ -339,8 +357,13 @@ impl SheetScore {
                 }
                 pre_starts.reverse();
                 for (i, s) in pre_starts.into_iter().enumerate() {
+                    let show_tempo_mark = i == 0;
                     measures.push(SheetMeasure {
                         number: 0,
+                        measure_label: "P".to_string(),
+                        tempo_label: show_tempo_mark.then(|| format!("={}", first_bpm.round() as u32)),
+                        time_sig_num_str: first_num.to_string(),
+                        time_sig_den_str: first_den.to_string(),
                         start_s: s,
                         end_s: s + first_meas_s,
                         nominal_end_s: s + first_meas_s,
@@ -349,8 +372,9 @@ impl SheetScore {
                         time_sig_den: first_den,
                         beats_per_measure: first_meas_beats,
                         show_time_sig: i == 0,
-                        show_tempo_mark: i == 0,
+                        show_tempo_mark,
                         has_fermata_hold: false,
+                        fermata_hold_frac: 0.75,
                         section_double_bar: false,
                         chords: Vec::new(),
                         rests: Vec::new(),
@@ -364,7 +388,7 @@ impl SheetScore {
         let mut prev_sig = (0u32, 0u32);
         let mut prev_bpm = 0.0_f64;
 
-        for seg_idx in 0..tempo_points.len() {
+        'seg_loop: for seg_idx in 0..tempo_points.len() {
             let tp = &tempo_points[seg_idx];
             let bpm = tp.bpm.clamp(20.0, 320.0);
             let (num, den) = parse_time_signature(&tp.time_signature);
@@ -434,6 +458,10 @@ impl SheetScore {
 
                 measures.push(SheetMeasure {
                     number: next_measure_num,
+                    measure_label: format!("M{next_measure_num}"),
+                    tempo_label: show_tempo_mark.then(|| format!("={}", bpm.round() as u32)),
+                    time_sig_num_str: num.to_string(),
+                    time_sig_den_str: den.to_string(),
                     start_s: cur_t,
                     end_s: m_end,
                     nominal_end_s: nominal_end,
@@ -444,6 +472,7 @@ impl SheetScore {
                     show_time_sig,
                     show_tempo_mark,
                     has_fermata_hold,
+                    fermata_hold_frac: ((m_beats - 1.0) / m_beats.max(1.0)).clamp(0.25, 0.85),
                     section_double_bar: is_end_of_nonfinal_seg,
                     chords: Vec::new(),
                     rests: Vec::new(),
@@ -453,7 +482,7 @@ impl SheetScore {
                 cur_t = m_end;
 
                 if measures.len() >= 1024 {
-                    break;
+                    break 'seg_loop;
                 }
             }
         }
@@ -461,6 +490,10 @@ impl SheetScore {
         if measures.is_empty() {
             measures.push(SheetMeasure {
                 number: 1,
+                measure_label: "M1".to_string(),
+                tempo_label: Some("=120".to_string()),
+                time_sig_num_str: "4".to_string(),
+                time_sig_den_str: "4".to_string(),
                 start_s: 0.0,
                 end_s: 2.0,
                 nominal_end_s: 2.0,
@@ -471,6 +504,7 @@ impl SheetScore {
                 show_time_sig: true,
                 show_tempo_mark: true,
                 has_fermata_hold: false,
+                fermata_hold_frac: 0.75,
                 section_double_bar: false,
                 chords: Vec::new(),
                 rests: Vec::new(),
@@ -528,18 +562,23 @@ impl SheetScore {
                     is_accent: note.velocity.unwrap_or(0.7) >= 0.88,
                 };
 
+                let mut chord_beat = beat;
                 if let Some(last) = chords.last_mut() {
                     if (beat - last.beat_in_measure).abs() <= 0.08 {
                         if !last.heads.iter().any(|h| h.lane == head.lane) {
                             last.heads.push(head);
                             last.heads.sort_by_key(|h| h.staff_pos);
+                            continue;
                         }
-                        continue;
+                        // Rapid same-lane strike (e.g., 32nd-note drag/diddle): preserve as a
+                        // distinct sequential chord column rather than silently dropping the note!
+                        chord_beat = (last.beat_in_measure + 0.125)
+                            .min((m.beats_per_measure - 0.05).max(0.0));
                     }
                 }
                 chords.push(SheetChord {
                     time_s: note.effective_time_s,
-                    beat_in_measure: beat,
+                    beat_in_measure: chord_beat,
                     rhythm: RhythmValue::Quarter,
                     heads: vec![head],
                 });
@@ -576,7 +615,11 @@ impl SheetScore {
                         .fold(0.0_f64, f64::max);
 
                     let rhythm = if roll_dur > 0.0 {
-                        RhythmValue::from_beats(roll_dur.min(m.beats_per_measure - cur_b))
+                        let clamped_roll = roll_dur.min(m.beats_per_measure - cur_b);
+                        if next_b - (cur_b + clamped_roll) >= 0.45 {
+                            emit_rests_for_span(cur_b + clamped_roll, next_b, &mut rests);
+                        }
+                        RhythmValue::from_beats(clamped_roll)
                     } else if gap >= 1.85 && cur_b.fract().abs() < 0.08 {
                         // Clean long note vs quarter + rest: use Quarter + Rests for percussion readability
                         // unless it's a cymbal hit or starts on beat 1 with 2+ full beats free
@@ -592,10 +635,22 @@ impl SheetScore {
                         // Off-beat eighth followed by rest(s)
                         emit_rests_for_span(cur_b + 0.5, next_b, &mut rests);
                         RhythmValue::Eighth
+                    } else if gap >= 1.15 && cur_b.fract().abs() > 0.15 {
+                        // Off-beat 16th followed by long rest(s)
+                        let rest_start = (cur_b * 2.0).ceil() / 2.0;
+                        emit_rests_for_span(rest_start, next_b, &mut rests);
+                        RhythmValue::Sixteenth
                     } else {
                         RhythmValue::from_beats(gap)
                     };
                     chords[ci].rhythm = rhythm;
+                }
+            }
+
+            if m.has_fermata_hold {
+                if let Some(last_chord) = chords.last() {
+                    let hold_beat = (last_chord.beat_in_measure + 1.0).min(m.beats_per_measure);
+                    m.fermata_hold_frac = (hold_beat / m.beats_per_measure.max(1.0)).clamp(0.25, 0.85);
                 }
             }
 
@@ -619,32 +674,32 @@ impl SheetScore {
             let pre = ((song_time_s - first.start_s) / dur).clamp(-0.65, 0.0) as f32;
             return (0, pre);
         }
-        for (idx, m) in self.measures.iter().enumerate() {
-            if song_time_s < m.end_s || idx + 1 == self.measures.len() {
-                let frac = if m.has_fermata_hold {
-                    // Sweep beats 1..3 in true tempo, then hold gently over Beat 4's fermata rest
-                    // and reach `1.0` smoothly right at `m.end_s` (zero vertical scroll jump!).
-                    let nom_dur = (m.nominal_end_s - m.start_s).max(1e-4);
-                    let raw = (song_time_s - m.start_s) / nom_dur;
-                    if raw <= 0.75 {
-                        raw.clamp(0.0, 0.75) as f32
-                    } else {
-                        let hold_start = m.start_s + 0.75 * nom_dur;
-                        let hold_span = (m.end_s - hold_start).max(1e-4);
-                        let u = ((song_time_s - hold_start) / hold_span).clamp(0.0, 1.0);
-                        // Smooth cubic ease-in toward the end of the hold so the playhead lingers
-                        // visibly on Beat 4's fermata rest, then glides smoothly into M11 Beat 1
-                        let eased = u * u * (3.0 - 2.0 * u);
-                        (0.75 + 0.25 * eased) as f32
-                    }
-                } else {
-                    let dur = (m.end_s - m.start_s).max(1e-4);
-                    ((song_time_s - m.start_s) / dur).clamp(0.0, 1.0) as f32
-                };
-                return (idx, frac);
+        // Binary search (`O(log M)`) for the first measure whose `end_s > song_time_s`.
+        let idx = self
+            .measures
+            .partition_point(|m| m.end_s <= song_time_s)
+            .min(self.measures.len() - 1);
+        let m = &self.measures[idx];
+        let frac = if m.has_fermata_hold {
+            // Sweep playable beats in true tempo, then hold gently over the fermata rest
+            // and reach `1.0` smoothly right at `m.end_s` (zero vertical scroll jump!).
+            let nom_dur = (m.nominal_end_s - m.start_s).max(1e-4);
+            let hold_f = m.fermata_hold_frac.clamp(0.25, 0.85);
+            let raw = (song_time_s - m.start_s) / nom_dur;
+            if raw <= hold_f {
+                raw.clamp(0.0, hold_f) as f32
+            } else {
+                let hold_start = m.start_s + hold_f * nom_dur;
+                let hold_span = (m.end_s - hold_start).max(1e-4);
+                let u = ((song_time_s - hold_start) / hold_span).clamp(0.0, 1.0);
+                let eased = u * u * (3.0 - 2.0 * u);
+                (hold_f + (1.0 - hold_f) * eased) as f32
             }
-        }
-        (self.measures.len() - 1, 1.0)
+        } else {
+            let dur = (m.end_s - m.start_s).max(1e-4);
+            ((song_time_s - m.start_s) / dur).clamp(0.0, 1.0) as f32
+        };
+        (idx, frac)
     }
 }
 
@@ -798,6 +853,7 @@ fn draw_line_z(
 ///
 /// `camera_y_offset` counter-offsets Space Invaders camera kick so the sheet stays rock-steady
 /// and pixel-locked to its Bevy UI header/footer chrome during drum hits.
+#[allow(clippy::too_many_arguments)]
 pub fn render_sheet_music_panel(
     painter: &mut ShapePainter,
     score: &SheetScore,
@@ -806,6 +862,7 @@ pub fn render_sheet_music_panel(
     dock: SheetDock,
     camera_y_offset: f32,
     elapsed_s: f32,
+    scratch: &mut SheetRenderScratch,
 ) {
     let Some((left_x, right_x)) = dock.panel_x_bounds() else {
         return;
@@ -969,11 +1026,6 @@ pub fn render_sheet_music_panel(
             let is_active_measure = m_idx == active_m_idx;
 
             // Measure number above left barline (`M1`, `M2`, `M3`, ... or `P` for pickup)
-            let m_num_str = if m.number == 0 {
-                "P".to_string()
-            } else {
-                format!("M{}", m.number)
-            };
             let label_col = if is_active_measure {
                 Color::linear_rgba(0.02, 0.24, 0.38, 0.98 * sys_alpha)
             } else {
@@ -981,17 +1033,19 @@ pub fn render_sheet_music_panel(
             };
             draw_vector_text(
                 painter,
-                &m_num_str,
+                &m.measure_label,
                 m_left + 4.0,
                 staff_top_y + 38.0,
-                9.0,
-                1.6,
-                label_col,
-                28.0,
+                VectorTextStyle {
+                    height: 9.0,
+                    thickness: 1.6,
+                    color: label_col,
+                    z: 28.0,
+                },
             );
 
             // Optional tempo marking (`♩=65`, `♩=130`) above measure start (clear of high-staff accents!)
-            if m.show_tempo_mark {
+            if let Some(bpm_str) = m.tempo_label.as_deref() {
                 let tx = m_left + 50.0;
                 let ty = staff_top_y + 41.5;
                 // Miniature quarter-note glyph
@@ -1003,16 +1057,17 @@ pub fn render_sheet_music_panel(
                 painter.set_color(ink);
                 painter.circle(3.4);
                 draw_line_z(painter, tx + 3.2, ty, tx + 3.2, ty + 12.5, 28.0, 1.5, ink);
-                let bpm_str = format!("={}", m.bpm.round() as u32);
                 draw_vector_text(
                     painter,
-                    &bpm_str,
+                    bpm_str,
                     tx + 9.5,
                     ty - 3.5,
-                    9.0,
-                    1.6,
-                    ink,
-                    28.0,
+                    VectorTextStyle {
+                        height: 9.0,
+                        thickness: 1.6,
+                        color: ink,
+                        z: 28.0,
+                    },
                 );
             }
 
@@ -1020,25 +1075,25 @@ pub fn render_sheet_music_panel(
             let mut notes_left = m_left;
             if m.show_time_sig {
                 let ts_x = m_left + 8.0;
+                let ts_style = VectorTextStyle {
+                    height: 14.5,
+                    thickness: 2.4,
+                    color: ink,
+                    z: 28.2,
+                };
                 draw_vector_text(
                     painter,
-                    &m.time_sig_num.to_string(),
+                    &m.time_sig_num_str,
                     ts_x,
                     staff_bottom_y + 2.28 * STAFF_LINE_GAP,
-                    14.5,
-                    2.4,
-                    ink,
-                    28.2,
+                    ts_style,
                 );
                 draw_vector_text(
                     painter,
-                    &m.time_sig_den.to_string(),
+                    &m.time_sig_den_str,
                     ts_x,
                     staff_bottom_y + 0.28 * STAFF_LINE_GAP,
-                    14.5,
-                    2.4,
-                    ink,
-                    28.2,
+                    ts_style,
                 );
                 notes_left = m_left + 26.0;
             }
@@ -1147,42 +1202,58 @@ pub fn render_sheet_music_panel(
                 }
             }
 
-            // Precompute chord X positions & stem endpoints (upward or downward, overridden cleanly by beams)
-            let mut chord_xs = Vec::with_capacity(m.chords.len());
-            let mut chord_stem_ends = Vec::with_capacity(m.chords.len());
-            let mut chord_beamed = vec![false; m.chords.len()];
+            // Precompute chord X positions & stem endpoints using reusable scratch buffers (zero allocs/frame)
+            scratch.chord_xs.clear();
+            scratch.chord_stem_ends.clear();
+            scratch.chord_beamed.clear();
+            scratch.chord_beamed.resize(m.chords.len(), false);
+
+            let min_note_x = notes_left + 10.0;
+            let max_note_x = (notes_right - 6.0).max(min_note_x);
 
             for chord in &m.chords {
-                let cx_note = beat_to_x(chord.beat_in_measure).clamp(notes_left + 10.0, notes_right - 10.0);
-                chord_xs.push(cx_note);
+                let cx_note = beat_to_x(chord.beat_in_measure).clamp(min_note_x, max_note_x);
+                scratch.chord_xs.push(cx_note);
                 if chord.is_stem_down() {
                     let min_p = chord.min_staff_pos();
                     let bot_y = staff_bottom_y + ((min_p as f32) * HALF_STEP - 38.0).min(-12.0);
-                    chord_stem_ends.push(bot_y);
+                    scratch.chord_stem_ends.push(bot_y);
                 } else {
                     let max_p = chord.max_staff_pos();
                     let overshoot = if max_p >= 8 { 21.0 } else { 27.0 };
                     let top_y = staff_bottom_y + (max_p as f32) * HALF_STEP + overshoot;
-                    chord_stem_ends.push(top_y.max(staff_top_y + 18.0));
+                    scratch.chord_stem_ends.push(top_y.max(staff_top_y + 18.0));
+                }
+            }
+
+            // Backward de-overlap pass: prevents late-bar offbeats (e.g., Beat 4.5 & 4.75) from
+            // colliding against the right barline clamp.
+            const MIN_CHORD_SEP_PX: f32 = 9.0;
+            if scratch.chord_xs.len() >= 2 {
+                for ci in (0..scratch.chord_xs.len() - 1).rev() {
+                    let max_prev = scratch.chord_xs[ci + 1] - MIN_CHORD_SEP_PX;
+                    if scratch.chord_xs[ci] > max_prev {
+                        scratch.chord_xs[ci] = max_prev.max(min_note_x);
+                    }
                 }
             }
 
             for beam in &m.beams {
                 let y_end = staff_bottom_y + beam.stem_end_y_rel;
                 for ci in beam.start_chord..=beam.end_chord {
-                    chord_stem_ends[ci] = y_end;
-                    chord_beamed[ci] = true;
+                    scratch.chord_stem_ends[ci] = y_end;
+                    scratch.chord_beamed[ci] = true;
                 }
             }
 
             // Draw stems, flags, noteheads, ledger lines, flams, rolls, accents
             for (ci, chord) in m.chords.iter().enumerate() {
-                let nx = chord_xs[ci];
+                let nx = scratch.chord_xs[ci];
                 let stem_down = chord.is_stem_down();
                 let stem_x = if stem_down { nx - 5.2 } else { nx + 5.6 };
                 let min_y = staff_bottom_y + (chord.min_staff_pos() as f32) * HALF_STEP;
                 let max_y = staff_bottom_y + (chord.max_staff_pos() as f32) * HALF_STEP;
-                let stem_end_y = chord_stem_ends[ci];
+                let stem_end_y = scratch.chord_stem_ends[ci];
 
                 // Shared vertical stem (UP from right edge, or DOWN from left edge)
                 if chord.rhythm.has_stem() {
@@ -1190,7 +1261,7 @@ pub fn render_sheet_music_panel(
                     draw_line_z(painter, stem_x, stem_start_y, stem_x, stem_end_y, 28.4, 2.0, ink);
 
                     // Isolated flag(s) if not part of a horizontal beam group
-                    if !chord_beamed[ci] && chord.rhythm.beam_level() > 0 {
+                    if !scratch.chord_beamed[ci] && chord.rhythm.beam_level() > 0 {
                         if stem_down {
                             draw_stem_flags_down(
                                 painter,
@@ -1254,6 +1325,7 @@ pub fn render_sheet_music_panel(
                             painter.set_color(Color::linear_rgba(0.76, 0.08, 0.14, 0.88 * sys_alpha));
                             painter.circle(9.6);
                         }
+                        NoteStatus::Skipped => {}
                         NoteStatus::Pending | NoteStatus::ActiveRoll { .. } => {
                             if is_near_now {
                                 let pulse = 0.72 + 0.28 * (elapsed_s * 16.0).sin().abs();
@@ -1287,6 +1359,7 @@ pub fn render_sheet_music_panel(
                             Color::linear_rgba(0.02, 0.32, 0.20, 0.98 * sys_alpha)
                         }
                         NoteStatus::Missed => Color::linear_rgba(0.62, 0.05, 0.10, 0.98 * sys_alpha),
+                        NoteStatus::Skipped => Color::linear_rgba(0.24, 0.26, 0.30, 0.55 * sys_alpha),
                         _ => ink,
                     };
 
@@ -1411,17 +1484,21 @@ pub fn render_sheet_music_panel(
                                 roll_col,
                             );
                         }
-                        let roll_px = ((head.roll_duration_beats / m.beats_per_measure) as f32
-                            * notes_span)
-                            .clamp(16.0, notes_right - nx);
-                        let steps = ((roll_px / 6.0).ceil() as usize).clamp(3, 28);
-                        let step_x = roll_px / steps as f32;
-                        for s in 0..steps {
-                            let x0 = nx + 7.5 + (s as f32) * step_x;
-                            let x1 = x0 + step_x;
-                            let y0 = ny + if s % 2 == 0 { -2.4 } else { 2.4 };
-                            let y1 = ny + if s % 2 == 0 { 2.4 } else { -2.4 };
-                            draw_line_z(painter, x0, y0, x1, y1, 29.2, 2.0, roll_col);
+                        let wave_start_x = nx + 7.5;
+                        let max_roll_px = (notes_right - wave_start_x - 3.0).max(0.0);
+                        if max_roll_px >= 6.0 {
+                            let raw_roll_px =
+                                (head.roll_duration_beats / m.beats_per_measure) as f32 * notes_span;
+                            let roll_px = raw_roll_px.clamp(6.0, max_roll_px);
+                            let steps = ((roll_px / 6.0).ceil() as usize).clamp(2, 28);
+                            let step_x = roll_px / steps as f32;
+                            for s in 0..steps {
+                                let x0 = wave_start_x + (s as f32) * step_x;
+                                let x1 = x0 + step_x;
+                                let y0 = ny + if s % 2 == 0 { -2.4 } else { 2.4 };
+                                let y1 = ny + if s % 2 == 0 { 2.4 } else { -2.4 };
+                                draw_line_z(painter, x0, y0, x1, y1, 29.2, 2.0, roll_col);
+                            }
                         }
                     }
                 }
@@ -1441,8 +1518,8 @@ pub fn render_sheet_music_panel(
             // Draw bold horizontal rhythmic beams for grouped eighths/sixteenths (top or bottom)
             for beam in &m.beams {
                 let x_off = if beam.stem_down { -5.2 } else { 5.6 };
-                let x0 = chord_xs[beam.start_chord] + x_off;
-                let x1 = chord_xs[beam.end_chord] + x_off;
+                let x0 = scratch.chord_xs[beam.start_chord] + x_off;
+                let x1 = scratch.chord_xs[beam.end_chord] + x_off;
                 let y = staff_bottom_y + beam.stem_end_y_rel;
                 draw_line_z(painter, x0, y, x1, y, 28.8, 4.4, ink);
 
@@ -1450,11 +1527,11 @@ pub fn render_sheet_music_panel(
                 let sec_y = if beam.stem_down { y + 6.8 } else { y - 6.8 };
                 for ci in beam.start_chord..=beam.end_chord {
                     if m.chords[ci].rhythm.beam_level() >= 2 {
-                        let cx0 = chord_xs[ci] + x_off;
+                        let cx0 = scratch.chord_xs[ci] + x_off;
                         let cx1 = if ci < beam.end_chord
                             && m.chords[ci + 1].rhythm.beam_level() >= 2
                         {
-                            chord_xs[ci + 1] + x_off
+                            scratch.chord_xs[ci + 1] + x_off
                         } else if ci > beam.start_chord
                             && m.chords[ci - 1].rhythm.beam_level() >= 2
                         {
@@ -1656,6 +1733,15 @@ fn draw_rest(painter: &mut ShapePainter, kind: RestKind, x: f32, staff_bottom_y:
     }
 }
 
+/// Styling configuration for [`draw_vector_text`].
+#[derive(Clone, Copy)]
+struct VectorTextStyle {
+    height: f32,
+    thickness: f32,
+    color: Color,
+    z: f32,
+}
+
 /// Lightweight crisp vector stroke font for scrolling measure numbers (`M12`), time signatures (`4/4`),
 /// and tempo marks (`=130`) that stay locked 1:1 with the scrolling vector staff at 60+ fps.
 fn draw_vector_text(
@@ -1663,11 +1749,12 @@ fn draw_vector_text(
     text: &str,
     start_x: f32,
     bottom_y: f32,
-    height: f32,
-    thickness: f32,
-    color: Color,
-    z: f32,
+    style: VectorTextStyle,
 ) {
+    let height = style.height;
+    let thickness = style.thickness;
+    let color = style.color;
+    let z = style.z;
     let w = height * 0.56;
     let adv = w + height * 0.28;
     let mut x = start_x;
@@ -2069,5 +2156,77 @@ mod tests {
         assert_eq!(m3.rests.len(), 1);
         assert!((m3.rests[0].beat_in_measure - 2.0).abs() < 1e-6);
         assert_eq!(m3.rests[0].kind, RestKind::Quarter);
+    }
+
+    #[test]
+    fn rapid_same_lane_notes_are_preserved_and_rolls_emit_trailing_rests() {
+        let chart = EffectiveChart {
+            song: SongMetadata {
+                title: "Diddle & Roll Edge Cases".to_string(),
+                audio_file: "edge.wav".to_string(),
+                duration_s: 4.0,
+                chart_source: ChartSource::Synthetic,
+                active_lanes: Some(vec![LaneId::Snare]),
+            },
+            effective_audio_offset_s: 0.0,
+            pre_roll_s: 1.5,
+            warnings: Vec::new(),
+            tempo_map: vec![TempoPoint {
+                time_s: 0.0,
+                bpm: 120.0,
+                time_signature: "4/4".to_string(),
+            }],
+            active_lanes: vec![LaneId::Snare],
+            notes: vec![
+                // Two rapid snare hits 20 ms apart (0.04 beats < 0.08) -> both MUST be engraved!
+                EffectiveNote {
+                    index: 0,
+                    id: "d1".to_string(),
+                    effective_time_s: 0.0,
+                    lane: LaneId::Snare,
+                    source_instrument: "snare".to_string(),
+                    note_type: NoteType::Hit,
+                    duration_s: None,
+                    articulation: None,
+                    velocity: Some(0.8),
+                    confidence: Some(1.0),
+                },
+                EffectiveNote {
+                    index: 1,
+                    id: "d2".to_string(),
+                    effective_time_s: 0.02,
+                    lane: LaneId::Snare,
+                    source_instrument: "snare".to_string(),
+                    note_type: NoteType::Hit,
+                    duration_s: None,
+                    articulation: None,
+                    velocity: Some(0.8),
+                    confidence: Some(1.0),
+                },
+                // 1-beat snare roll on beat 1.0 (0.50 s) followed by 2 beats of silence -> must emit rests!
+                EffectiveNote {
+                    index: 2,
+                    id: "r1".to_string(),
+                    effective_time_s: 0.5,
+                    lane: LaneId::Snare,
+                    source_instrument: "snare".to_string(),
+                    note_type: NoteType::Roll,
+                    duration_s: Some(0.5),
+                    articulation: None,
+                    velocity: Some(0.8),
+                    confidence: Some(1.0),
+                },
+            ],
+        };
+
+        let score = SheetScore::from_chart(&chart);
+        let m1 = &score.measures[0];
+        let total_heads: usize = m1.chords.iter().map(|c| c.heads.len()).sum();
+        assert_eq!(total_heads, 3, "rapid same-lane note must never be dropped");
+        assert_eq!(m1.chords.len(), 3);
+        assert!(
+            !m1.rests.is_empty(),
+            "trailing silence after a short roll should emit rests"
+        );
     }
 }

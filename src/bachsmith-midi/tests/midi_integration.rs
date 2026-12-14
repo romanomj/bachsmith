@@ -714,3 +714,48 @@ fn virtual_clock_step_replay_and_capture_jsonl_roundtrip() {
     assert!(source.is_finished());
     assert_eq!(buf[1].data1, 38);
 }
+
+#[test]
+fn ignores_truncated_midi_packets_and_allows_velocity_breakthrough_debounce() {
+    let cfg = PadMappingConfig::from_json_path(default_mapping_path()).unwrap();
+    let mut mapper = HitMapper::new(cfg).unwrap();
+    let anchor = Instant::now();
+
+    // Truncated 2-byte Note On and CC4 packets must not trigger hits or overwrite CC4.
+    let trunc_note = RawMidiEvent::from_slice(anchor, 1_000, &[0x99, 38]).unwrap();
+    assert!(!trunc_note.is_note_on());
+    assert!(mapper.process_raw(trunc_note, true).is_none());
+
+    let trunc_cc4 = RawMidiEvent::from_slice(anchor, 2_000, &[0xB9, 4]).unwrap();
+    assert!(!trunc_cc4.is_control_change());
+    assert!(mapper.process_raw(trunc_cc4, true).is_none());
+    assert_eq!(mapper.latest_cc4(), None);
+
+    // Soft accidental stick-rest vibration (vel 10) followed 8 ms later by a strong strike (vel 105)
+    // must break through debounce so the primary strike is never swallowed.
+    let soft_rest = RawMidiEvent::from_slice(anchor, 10_000_000, &[0x99, 38, 10]).unwrap();
+    assert!(mapper.process_raw(soft_rest, false).is_some());
+
+    let primary_strike = RawMidiEvent::from_slice(
+        anchor + Duration::from_millis(8),
+        18_000_000,
+        &[0x99, 38, 105],
+    )
+    .unwrap();
+    let hit = mapper
+        .process_raw(primary_strike, false)
+        .expect("strong strike immediately after tiny vel-10 vibration should break through debounce");
+    assert_eq!(hit.velocity, 105);
+
+    // Out-of-order stale timestamp must not pass or move debounce anchor backwards.
+    let stale = RawMidiEvent::from_slice(anchor, 12_000_000, &[0x99, 38, 95]).unwrap();
+    assert!(mapper.process_raw(stale, false).is_none());
+    assert_eq!(mapper.stats().debounced_hits, 1);
+
+    // Out-of-range calibration values fail validation on parse/save.
+    let bad_cal = CalibrationConfig {
+        audio_hit_offset_ms: 500.0,
+        ..CalibrationConfig::default()
+    };
+    assert!(bad_cal.validate().is_err());
+}
