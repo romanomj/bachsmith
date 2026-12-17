@@ -39,6 +39,11 @@ const STAR_COORDS: [(f32, f32); STAR_COUNT] = {
     coords
 };
 
+/// Render the cosmic starfield + nebula atmosphere alone for the Splash Screen and Main Menu.
+pub fn render_menu_backdrop(painter: &mut ShapePainter, elapsed_s: f32) {
+    draw_cosmic_backdrop(painter, 0.0, (0.28, 0.78, 1.0), 0, elapsed_s);
+}
+
 /// Render the entire 2026 Neo-Retro Arcade stage & transient FX.
 pub fn render_playfield(
     painter: &mut ShapePainter,

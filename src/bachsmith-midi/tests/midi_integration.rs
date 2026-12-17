@@ -2,7 +2,7 @@
 //! Runs 100% headlessly on Windows 11 without GPU, audio, or physical TD-07KV attached.
 
 use bachsmith_midi::{
-    is_td07_port, read_capture_jsonl, select_preferred_port, write_capture_jsonl,
+    is_td07_port, read_capture_jsonl, select_live_port, select_preferred_port, write_capture_jsonl,
     CalibrationConfig, CalibrationOffsets, CaptureRecord, HiHatState, HitMapper, LaneId,
     LatencySummary, MidiConnectionState, MidiHitEvent, MidiInputPipeline, MidiInputSource,
     PadHitEvent, PadId, PadMappingConfig, RawMidiEvent, ReplayMidiSource, ReplayMode, ZoneId,
@@ -758,4 +758,59 @@ fn ignores_truncated_midi_packets_and_allows_velocity_breakthrough_debounce() {
         ..CalibrationConfig::default()
     };
     assert!(bad_cal.validate().is_err());
+}
+
+#[test]
+fn select_live_port_falls_back_to_generic_usb_midi_and_many_to_one_toms_work() {
+    let macos_ports = vec![
+        "IAC Driver Bus 1".to_string(),
+        "Network Session 1".to_string(),
+        "USB MIDI Interface".to_string(),
+    ];
+    let patterns = vec!["TD-07".to_string(), "Roland".to_string()];
+
+    // Auto mode ignores virtual IAC/Network ports and connects to the generic USB MIDI interface.
+    assert_eq!(select_live_port(&macos_ports, None, &patterns), Some(2));
+    // Explicit pinned port that isn't attached does not hijack another port.
+    assert_eq!(
+        select_live_port(&macos_ports, Some("Missing Kit"), &patterns),
+        None
+    );
+
+    // Many-to-one mapping: map all 3 toms (48, 45, 43) AND a brand-new custom note (60) to Tom1!
+    let mut cfg = PadMappingConfig::from_json_path(default_mapping_path()).unwrap();
+    cfg.assign_note_to_lane(48, LaneId::Tom1);
+    cfg.assign_note_to_lane(45, LaneId::Tom1);
+    cfg.assign_note_to_lane(43, LaneId::Tom1);
+    cfg.assign_note_to_lane(60, LaneId::Tom1);
+    assert_eq!(cfg.notes_for_lane(LaneId::Tom1), vec![43, 45, 48, 60]);
+    assert!(cfg.notes_for_lane(LaneId::Tom2).is_empty());
+    assert!(cfg.notes_for_lane(LaneId::Tom3).is_empty());
+
+    // Roundtrip JSON persistence preserves all many-to-one mappings.
+    let roundtripped = PadMappingConfig::from_json_str(&cfg.to_json_string_pretty().unwrap()).unwrap();
+    assert_eq!(roundtripped.notes_for_lane(LaneId::Tom1), vec![43, 45, 48, 60]);
+
+    // Rapid strikes on physical Tom 1 (48) and Tom 2 (45) 5 ms apart MUST BOTH fire LaneId::Tom1
+    // because distinct physical PadIds are preserved!
+    let mut mapper = HitMapper::new(roundtripped).unwrap();
+    let anchor = Instant::now();
+    let h1 = RawMidiEvent::from_slice(anchor, 1_000_000, &[0x99, 48, 100]).unwrap();
+    let h2 = RawMidiEvent::from_slice(anchor + Duration::from_millis(5), 6_000_000, &[0x99, 45, 96])
+        .unwrap();
+    let m1 = mapper.process_raw(h1, false).unwrap();
+    let m2 = mapper.process_raw(h2, false).unwrap();
+    assert_eq!(m1.lane, Some(LaneId::Tom1));
+    assert_eq!(m2.lane, Some(LaneId::Tom1));
+
+    // Guided wizard clear_all_lane_assignments() clears every lane so every pad prompts "What is this?".
+    let mut cleared = cfg;
+    cleared.clear_all_lane_assignments();
+    for lane in LaneId::ALL {
+        assert!(cleared.notes_for_lane(lane).is_empty());
+    }
+    let mut cleared_mapper = HitMapper::new(cleared).unwrap();
+    let hh = RawMidiEvent::from_slice(anchor, 10_000_000, &[0x99, 42, 95]).unwrap();
+    let unmapped = cleared_mapper.process_raw(hh, true).unwrap();
+    assert_eq!(unmapped.lane, None);
 }

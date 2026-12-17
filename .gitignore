@@ -37,6 +37,7 @@ scratch/
 *.pdf
 *.mov
 bachsmith.settings.json
+bachsmith.midi-map.json
 
 # Rust build artifacts
 target/

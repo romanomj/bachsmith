@@ -67,6 +67,36 @@ pub fn select_preferred_port(
     None
 }
 
+/// Choose the best live MIDI input port index, extending [`select_preferred_port`] with a
+/// zero-setup fallback for non-Roland / macOS CoreMIDI USB-MIDI adapters when in Auto mode
+/// (`exact_preferred == None`): picks the first non-virtual hardware port available.
+pub fn select_live_port(
+    port_names: &[String],
+    exact_preferred: Option<&str>,
+    patterns: &[String],
+) -> Option<usize> {
+    if let Some(idx) = select_preferred_port(port_names, exact_preferred, patterns) {
+        return Some(idx);
+    }
+    // If the user explicitly pinned a port name, wait for that exact device rather than hijacking another.
+    if exact_preferred.is_some_and(|s| !s.trim().is_empty()) {
+        return None;
+    }
+    // Auto mode fallback: connect to the first real (non-virtual) hardware MIDI port
+    // (e.g. generic USB-C MIDI interface, Alesis, Yamaha, or TD-07 in GENERIC mode on macOS).
+    port_names.iter().position(|name| {
+        let trimmed = name.trim();
+        !trimmed.is_empty() && !is_virtual_system_port(trimmed)
+    })
+}
+
+fn is_virtual_system_port(name: &str) -> bool {
+    contains_ascii_case_insensitive(name, "iac driver")
+        || contains_ascii_case_insensitive(name, "network session")
+        || contains_ascii_case_insensitive(name, "microsoft gs")
+        || contains_ascii_case_insensitive(name, "midi through")
+}
+
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     if n.is_empty() {
@@ -186,7 +216,7 @@ impl WinMmMidiSource {
             .map(|p| midi_in.port_name(p).unwrap_or_default())
             .collect();
 
-        let Some(port_idx) = select_preferred_port(
+        let Some(port_idx) = select_live_port(
             &port_names,
             self.preferred_port_name.as_deref(),
             &self.preferred_patterns,
@@ -327,6 +357,25 @@ impl MidiInputSource for WinMmMidiSource {
 
     fn request_reconnect(&mut self) {
         self.reconnect_requested = true;
+    }
+
+    fn set_preferred_port(&mut self, port_name: Option<String>) {
+        let cleaned = port_name.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+        self.preferred_port_name = cleaned;
+        if self.connection.is_some() {
+            self.disconnect();
+        } else {
+            self.reconnect_not_before = None;
+            let _ = self.try_connect_now();
+            self.last_poll = Some(Instant::now());
+        }
     }
 }
 

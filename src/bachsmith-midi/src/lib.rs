@@ -17,7 +17,7 @@ pub use calibration::{
     CALIBRATION_OFFSET_MAX_MS, CALIBRATION_OFFSET_MIN_MS, CALIBRATION_SCHEMA_VERSION,
 };
 pub use live::{
-    is_td07_port, list_input_ports, select_preferred_port, WinMmMidiSource,
+    is_td07_port, list_input_ports, select_live_port, select_preferred_port, WinMmMidiSource,
     DEFAULT_PORT_POLL_INTERVAL, PNP_SETTLE_DELAY, RING_BUFFER_CAPACITY,
 };
 pub use mapping::{

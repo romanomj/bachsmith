@@ -16,6 +16,7 @@ use crate::palette::{KickDisplayMode, SheetDock};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const SETTINGS_FILENAME: &str = "bachsmith.settings.json";
+pub const MIDI_MAP_FILENAME: &str = "bachsmith.midi-map.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +24,8 @@ pub struct AppSettings {
     pub schema_version: u32,
     pub fullscreen: bool,
     pub audio_device_id: Option<String>,
+    /// Persisted OS MIDI input port name (`None` = Auto-detect TD-07 / first hardware USB-MIDI port).
+    pub midi_port_name: Option<String>,
     pub calibration: CalibrationOffsets,
     pub kick_mode: KickDisplayMode,
     pub sheet_dock: SheetDock,
@@ -38,6 +41,7 @@ impl Default for AppSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             fullscreen: false,
             audio_device_id: None,
+            midi_port_name: None,
             calibration: CalibrationOffsets::default(),
             kick_mode: KickDisplayMode::DedicatedColumn,
             sheet_dock: SheetDock::Right,
@@ -85,12 +89,24 @@ impl AppSettings {
             self.audio_device_id = None;
         }
         if self
+            .midi_port_name
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            self.midi_port_name = None;
+        }
+        if self
             .last_song_slug
             .as_deref()
             .is_some_and(|s| s.trim().is_empty())
         {
             self.last_song_slug = None;
         }
+    }
+
+    /// Resolve the local custom MIDI pad-to-lane mapping file path (`bachsmith.midi-map.json`).
+    pub fn default_midi_map_path() -> PathBuf {
+        Self::default_path().with_file_name(MIDI_MAP_FILENAME)
     }
 
     /// Resolve the local settings file path beside the `songs/` folder parent (or current dir).

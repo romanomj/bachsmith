@@ -356,6 +356,11 @@ pub trait MidiInputSource: Send {
 
     /// Trigger an immediate port rescan / reconnect (e.g., on `WM_DEVICECHANGE` or UI "Retry").
     fn request_reconnect(&mut self);
+
+    /// Switch the preferred OS MIDI input port (`None` = Auto-detect) and reconnect cleanly.
+    fn set_preferred_port(&mut self, _port_name: Option<String>) {
+        self.request_reconnect();
+    }
 }
 
 /// Replay pacing mode for hardware-free testing and visual prototypes.
