@@ -47,6 +47,7 @@ pub struct DrumPadVisualSpec {
     pub is_cymbal: bool,
     pub is_kick_pedal: bool,
     /// Number of chrome tension lugs drawn around the hoop (`0` for cymbals & kick pedal).
+    #[allow(dead_code)]
     pub lug_count: usize,
 }
 

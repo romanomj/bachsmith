@@ -851,8 +851,8 @@ fn draw_line_z(
 
 /// Render the docked, scrolling 2026 Neo-Retro Studio Sheet Music QA panel.
 ///
-/// `camera_y_offset` counter-offsets Space Invaders camera kick so the sheet stays rock-steady
-/// and pixel-locked to its Bevy UI header/footer chrome during drum hits.
+/// `camera_offset` counter-offsets Space Invaders 2D camera micro-punch so the sheet stays
+/// rock-steady and pixel-locked to its Bevy UI header/footer chrome during drum hits.
 #[allow(clippy::too_many_arguments)]
 pub fn render_sheet_music_panel(
     painter: &mut ShapePainter,
@@ -860,19 +860,21 @@ pub fn render_sheet_music_panel(
     note_statuses: &[NoteStatus],
     song_time_s: f64,
     dock: SheetDock,
-    camera_y_offset: f32,
+    camera_offset: Vec2,
     elapsed_s: f32,
     scratch: &mut SheetRenderScratch,
 ) {
-    let Some((left_x, right_x)) = dock.panel_x_bounds() else {
+    let Some((raw_left_x, raw_right_x)) = dock.panel_x_bounds() else {
         return;
     };
 
-    let top_y = SHEET_TOP_Y + camera_y_offset;
-    let bot_y = SHEET_BOTTOM_Y + camera_y_offset;
-    let hdr_bot_y = SHEET_HEADER_BOTTOM_Y + camera_y_offset;
-    let ftr_top_y = SHEET_FOOTER_TOP_Y + camera_y_offset;
-    let focus_y = FOCUS_SYSTEM_Y + camera_y_offset;
+    let left_x = raw_left_x + camera_offset.x;
+    let right_x = raw_right_x + camera_offset.x;
+    let top_y = SHEET_TOP_Y + camera_offset.y;
+    let bot_y = SHEET_BOTTOM_Y + camera_offset.y;
+    let hdr_bot_y = SHEET_HEADER_BOTTOM_Y + camera_offset.y;
+    let ftr_top_y = SHEET_FOOTER_TOP_Y + camera_offset.y;
+    let focus_y = FOCUS_SYSTEM_Y + camera_offset.y;
 
     let width = right_x - left_x;
     let cx = (left_x + right_x) * 0.5;
@@ -882,53 +884,68 @@ pub fn render_sheet_music_panel(
     let view_cy = (hdr_bot_y + ftr_top_y) * 0.5;
 
     // 0. Clear Architectural Split-Screen Vertical Divider between Left & Right sides!
-    if let Some(div_x) = dock.divider_x() {
-        // Subtle dark smoked-glass vertical divider band
-        painter.reset();
-        painter.hollow = false;
-        painter.set_translation(Vec3::new(div_x, total_cy, 24.0));
-        painter.set_color(Color::linear_rgba(0.015, 0.025, 0.055, 0.85));
-        painter.rect(Vec2::new(14.0, total_h));
-
-        // Crisp luminous cyan-indigo center rail + outer hairline pinstripes
+    if let Some(raw_div_x) = dock.divider_x() {
+        let div_x = raw_div_x + camera_offset.x;
+        // Sleek glowing cyan vertical divider stem between Playfield Cabinet & Holographic Sheet QA Panel
         draw_line_z(
             painter,
             div_x,
-            bot_y + 16.0,
+            bot_y + 14.0,
             div_x,
-            top_y - 16.0,
-            24.5,
-            2.4,
-            Color::linear_rgba(0.24, 0.72, 0.98, 0.78),
+            top_y - 14.0,
+            24.4,
+            6.0,
+            Color::linear_rgba(0.14, 0.72, 1.15, 0.14),
         );
-        let side_col = Color::linear_rgba(0.14, 0.34, 0.56, 0.45);
-        draw_line_z(painter, div_x - 7.0, bot_y + 24.0, div_x - 7.0, top_y - 24.0, 24.3, 1.1, side_col);
-        draw_line_z(painter, div_x + 7.0, bot_y + 24.0, div_x + 7.0, top_y - 24.0, 24.3, 1.1, side_col);
+        draw_line_z(
+            painter,
+            div_x,
+            bot_y + 14.0,
+            div_x,
+            top_y - 14.0,
+            24.6,
+            1.4,
+            Color::linear_rgba(0.36, 1.45, 2.10, 0.88),
+        );
 
-        // Sculpted diamond anchor pips at top, center, and bottom of divider
-        for py in [top_y - 10.0, total_cy, bot_y + 10.0] {
+        // Luminous top, centered, and bottom diamond pins along the divider
+        for (idx, py) in [top_y - 8.0, total_cy, bot_y + 8.0].into_iter().enumerate() {
+            let sz = if idx == 1 { 9.5 } else { 7.5 };
             painter.reset();
             painter.hollow = false;
             painter.set_translation(Vec3::new(div_x, py, 24.8));
             painter.set_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
-            painter.set_color(Color::linear_rgba(0.32, 0.88, 1.0, 0.92));
-            painter.rect(Vec2::new(9.5, 9.5));
+            painter.set_color(Color::linear_rgba(0.38, 1.65, 2.35, 0.94));
+            painter.rect(Vec2::new(sz, sz));
+            painter.set_color(Color::linear_rgba(2.2, 2.8, 3.2, 0.94));
+            painter.rect(Vec2::new(sz * 0.45, sz * 0.45));
         }
     }
 
-    // 1. Sleek outer cabinet shadow & glassmorphic obsidian bezel
+    // 1. Rounded Frosted Midnight-Glass Holographic Panel Body + Soft Outer Cyan Glow Halo
+    let panel_radii = Vec4::splat(14.0);
+    painter.reset();
+    painter.hollow = true;
+    painter.thickness = 8.0;
+    painter.corner_radii = panel_radii;
+    painter.set_translation(Vec3::new(cx, total_cy, 24.9));
+    painter.set_color(Color::linear_rgba(0.16, 0.82, 1.35, 0.11));
+    painter.rect(Vec2::new(width + 2.0, total_h + 2.0));
+
     painter.reset();
     painter.hollow = false;
+    painter.corner_radii = panel_radii;
     painter.set_translation(Vec3::new(cx, total_cy, 25.0));
-    painter.set_color(Color::linear_rgba(0.010, 0.014, 0.030, 0.96));
+    painter.set_color(Color::srgba(0.032, 0.056, 0.115, 0.78));
     painter.rect(Vec2::new(width, total_h));
 
-    // 2. Warm matte studio-ivory parchment viewport (capped < 0.62 linear so it NEVER triggers HDR bloom!)
+    // Subtle inner cool frosted-glass sheen across the scrolling notation viewport
     painter.reset();
     painter.hollow = false;
+    painter.corner_radii = Vec4::splat(8.0);
     painter.set_translation(Vec3::new(cx, view_cy, 26.0));
-    painter.set_color(Color::linear_rgba(0.56, 0.54, 0.49, 0.98));
-    painter.rect(Vec2::new(width - 14.0, view_h));
+    painter.set_color(Color::srgba(0.048, 0.092, 0.175, 0.22));
+    painter.rect(Vec2::new(width - 12.0, view_h));
 
     // Continuous smooth scroll position (`active_m_f` is C0 continuous across every measure & fermata!)
     let (active_m_idx, active_m_prog) = score.locate_time(song_time_s);
@@ -936,16 +953,16 @@ pub fn render_sheet_music_panel(
     let active_m_f = active_m_idx as f32 + active_m_prog;
     let scroll_sys = (active_m_f / (MEASURES_PER_SYSTEM as f32)).max(0.0);
 
-    // Stationary subtle "PLAY ZONE" focus spotlight (systems glide smoothly through it — ZERO 162 px snap!)
+    // Subtle luminous holographic "PLAY ZONE" focus band behind active system
     {
-        let band_top = (focus_y + 115.0).min(hdr_bot_y);
-        let band_bot = (focus_y - 46.0).max(ftr_top_y);
+        let band_top = (focus_y + 104.0).min(hdr_bot_y);
+        let band_bot = (focus_y - 42.0).max(ftr_top_y);
         if band_top > band_bot {
             painter.reset();
             painter.hollow = false;
             painter.set_translation(Vec3::new(cx, (band_top + band_bot) * 0.5, 26.5));
-            painter.set_color(Color::linear_rgba(0.46, 0.56, 0.60, 0.24));
-            painter.rect(Vec2::new(width - 18.0, band_top - band_bot));
+            painter.set_color(Color::srgba(0.14, 0.42, 0.72, 0.085));
+            painter.rect(Vec2::new(width - 14.0, band_top - band_bot));
         }
     }
 
@@ -978,15 +995,16 @@ pub fn render_sheet_music_panel(
         let staff_top_y = staff_bottom_y + 4.0 * STAFF_LINE_GAP;
         let is_active_sys = sys_idx == active_sys;
 
-        // 5 bold horizontal staff lines (Z = 27.0 strictly above Z = 26.0 parchment!)
-        let line_ink = Color::linear_rgba(0.06, 0.08, 0.11, 0.92 * sys_alpha);
+        // 5 ultra-crisp holographic ice-blue/slate horizontal staff lines (Z = 27.0)
+        let line_ink = Color::srgba(0.38, 0.62, 0.84, 0.55 * sys_alpha);
         for line_i in 0..5 {
             let ly = staff_bottom_y + (line_i as f32) * STAFF_LINE_GAP;
-            draw_line_z(painter, staff_left, ly, staff_right, ly, 27.0, 1.65, line_ink);
+            draw_line_z(painter, staff_left, ly, staff_right, ly, 27.0, 1.1, line_ink);
         }
 
-        // Left system barline + Neutral Percussion Clef (`‖` two thick vertical bars between lines 2 & 4)
-        let ink = Color::linear_rgba(0.015, 0.02, 0.035, 0.98 * sys_alpha);
+        // Left system barline + Neutral Percussion Clef (`||` two sleek luminous ice-silver bars)
+        let ink = Color::srgba(0.72, 0.89, 0.99, 0.94 * sys_alpha);
+        let bar_ink = Color::srgba(0.48, 0.74, 0.94, 0.76 * sys_alpha);
         draw_line_z(
             painter,
             staff_left,
@@ -994,8 +1012,8 @@ pub fn render_sheet_music_panel(
             staff_left,
             staff_top_y,
             27.5,
-            2.4,
-            ink,
+            1.4,
+            bar_ink,
         );
         // Percussion clef bars
         let clef_x = staff_left + 12.0;
@@ -1027,9 +1045,9 @@ pub fn render_sheet_music_panel(
 
             // Measure number above left barline (`M1`, `M2`, `M3`, ... or `P` for pickup)
             let label_col = if is_active_measure {
-                Color::linear_rgba(0.02, 0.24, 0.38, 0.98 * sys_alpha)
+                Color::srgba(0.46, 0.94, 1.0, 0.98 * sys_alpha)
             } else {
-                Color::linear_rgba(0.12, 0.14, 0.19, 0.84 * sys_alpha)
+                Color::srgba(0.50, 0.72, 0.90, 0.84 * sys_alpha)
             };
             draw_vector_text(
                 painter,
@@ -1108,7 +1126,7 @@ pub fn render_sheet_music_panel(
             // Subtle vertical beat subdivision hairlines inside the active system for crisp QA inspection
             if is_active_measure || is_active_sys {
                 let beat_count = m.beats_per_measure.ceil() as usize;
-                let beat_col = Color::linear_rgba(0.08, 0.22, 0.30, 0.24 * sys_alpha);
+                let beat_col = Color::srgba(0.32, 0.68, 0.92, 0.14 * sys_alpha);
                 for b in 1..beat_count {
                     let bx = beat_to_x(b as f64);
                     draw_line_z(
@@ -1118,7 +1136,7 @@ pub fn render_sheet_music_panel(
                         bx,
                         staff_top_y + 4.0,
                         27.1,
-                        1.1,
+                        1.0,
                         beat_col,
                     );
                 }
@@ -1134,7 +1152,7 @@ pub fn render_sheet_music_panel(
                     staff_top_y,
                     27.6,
                     1.8,
-                    ink,
+                    bar_ink,
                 );
                 draw_line_z(
                     painter,
@@ -1143,7 +1161,7 @@ pub fn render_sheet_music_panel(
                     m_right,
                     staff_top_y,
                     27.6,
-                    4.4,
+                    4.2,
                     ink,
                 );
             } else if m.section_double_bar {
@@ -1155,7 +1173,7 @@ pub fn render_sheet_music_panel(
                     staff_top_y,
                     27.6,
                     1.8,
-                    ink,
+                    bar_ink,
                 );
                 draw_line_z(
                     painter,
@@ -1165,7 +1183,7 @@ pub fn render_sheet_music_panel(
                     staff_top_y,
                     27.6,
                     1.8,
-                    ink,
+                    bar_ink,
                 );
             } else {
                 draw_line_z(
@@ -1175,8 +1193,8 @@ pub fn render_sheet_music_panel(
                     m_right,
                     staff_top_y,
                     27.6,
-                    2.0,
-                    ink,
+                    1.8,
+                    bar_ink,
                 );
             }
 
@@ -1258,7 +1276,7 @@ pub fn render_sheet_music_panel(
                 // Shared vertical stem (UP from right edge, or DOWN from left edge)
                 if chord.rhythm.has_stem() {
                     let stem_start_y = if stem_down { max_y - 3.5 } else { min_y };
-                    draw_line_z(painter, stem_x, stem_start_y, stem_x, stem_end_y, 28.4, 2.0, ink);
+                    draw_line_z(painter, stem_x, stem_start_y, stem_x, stem_end_y, 28.4, 1.4, ink);
 
                     // Isolated flag(s) if not part of a horizontal beam group
                     if !scratch.chord_beamed[ci] && chord.rhythm.beam_level() > 0 {
@@ -1296,74 +1314,94 @@ pub fn render_sheet_music_panel(
                         let mut lp = 10;
                         while lp <= head.staff_pos {
                             let ly = staff_bottom_y + (lp as f32) * HALF_STEP;
-                            draw_line_z(painter, nx - 10.5, ly, nx + 10.5, ly, 27.8, 1.8, ink);
+                            draw_line_z(painter, nx - 10.0, ly, nx + 10.0, ly, 27.8, 1.3, ink);
                             lp += 2;
                         }
                     } else if head.staff_pos <= -2 {
                         let mut lp = -2;
                         while lp >= head.staff_pos {
                             let ly = staff_bottom_y + (lp as f32) * HALF_STEP;
-                            draw_line_z(painter, nx - 10.5, ly, nx + 10.5, ly, 27.8, 1.8, ink);
+                            draw_line_z(painter, nx - 10.0, ly, nx + 10.0, ly, 27.8, 1.3, ink);
                             lp -= 2;
                         }
                     }
 
-                    // Live QA Hit / Miss / Active-Now halo behind notehead
+                    // Live Holographic QA Hit / Miss / Active-Now glow behind notehead
                     match status {
                         NoteStatus::Cleared(_) => {
                             painter.reset();
                             painter.hollow = false;
+                            painter.set_translation(Vec3::new(nx, ny, 28.15));
+                            painter.set_color(Color::linear_rgba(0.08, 1.15, 0.72, 0.16 * sys_alpha));
+                            painter.circle(12.0);
                             painter.set_translation(Vec3::new(nx, ny, 28.2));
-                            painter.set_color(Color::linear_rgba(0.04, 0.48, 0.28, 0.42 * sys_alpha));
-                            painter.circle(9.2);
+                            painter.set_color(Color::linear_rgba(0.12, 1.45, 0.90, 0.34 * sys_alpha));
+                            painter.circle(8.6);
                         }
                         NoteStatus::Missed => {
+                            // Silky 2-layer glowing neon coral-red bloom halo + crisp hollow ring (matches mockup M5!)
                             painter.reset();
+                            painter.hollow = false;
+                            painter.set_translation(Vec3::new(nx, ny, 28.12));
+                            painter.set_color(Color::linear_rgba(1.45, 0.08, 0.18, 0.11 * sys_alpha));
+                            painter.circle(12.6);
+                            painter.set_translation(Vec3::new(nx, ny, 28.18));
+                            painter.set_color(Color::linear_rgba(1.85, 0.12, 0.24, 0.22 * sys_alpha));
+                            painter.circle(9.2);
                             painter.hollow = true;
-                            painter.thickness = 2.4;
-                            painter.set_translation(Vec3::new(nx, ny, 28.2));
-                            painter.set_color(Color::linear_rgba(0.76, 0.08, 0.14, 0.88 * sys_alpha));
-                            painter.circle(9.6);
+                            painter.thickness = 2.2;
+                            painter.set_translation(Vec3::new(nx, ny, 29.3));
+                            painter.set_color(Color::linear_rgba(2.55, 0.20, 0.34, 0.98 * sys_alpha));
+                            painter.circle(6.2);
                         }
                         NoteStatus::Skipped => {}
                         NoteStatus::Pending | NoteStatus::ActiveRoll { .. } => {
                             if is_near_now {
-                                let pulse = 0.72 + 0.28 * (elapsed_s * 16.0).sin().abs();
+                                let pulse = 0.75 + 0.25 * (elapsed_s * 16.0).sin().abs();
                                 painter.reset();
                                 painter.hollow = true;
                                 painter.thickness = 2.4;
                                 painter.set_translation(Vec3::new(nx, ny, 28.3));
                                 painter.set_color(Color::linear_rgba(
-                                    0.04,
-                                    0.62 * pulse,
-                                    0.80 * pulse,
-                                    0.92 * sys_alpha,
+                                    0.18,
+                                    1.45 * pulse,
+                                    2.15 * pulse,
+                                    0.94 * sys_alpha,
                                 ));
                                 painter.circle(10.2);
                             }
                         }
                     }
 
-                    // Lane-tinted crisp ink notehead (easy to cross-check against Space Invaders column!)
+                    // Holographic lane-tinted accent gem + luminous notehead color
                     let (lr, lg, lb) = lane_hdr_rgb(head.lane);
                     let max_c = lr.max(lg).max(lb).max(1.0);
                     let accent_col = Color::linear_rgba(
-                        (lr / max_c) * 0.62,
-                        (lg / max_c) * 0.62,
-                        (lb / max_c) * 0.62,
-                        0.98 * sys_alpha,
+                        (lr / max_c) * 1.10,
+                        (lg / max_c) * 1.10,
+                        (lb / max_c) * 1.10,
+                        0.95 * sys_alpha,
                     );
 
                     let head_col = match status {
                         NoteStatus::Cleared(_) => {
-                            Color::linear_rgba(0.02, 0.32, 0.20, 0.98 * sys_alpha)
+                            Color::linear_rgba(0.22, 2.15, 1.35, 0.98 * sys_alpha)
                         }
-                        NoteStatus::Missed => Color::linear_rgba(0.62, 0.05, 0.10, 0.98 * sys_alpha),
-                        NoteStatus::Skipped => Color::linear_rgba(0.24, 0.26, 0.30, 0.55 * sys_alpha),
+                        NoteStatus::Missed => {
+                            Color::linear_rgba(2.55, 0.18, 0.32, 0.98 * sys_alpha)
+                        }
+                        NoteStatus::Skipped => Color::srgba(0.36, 0.48, 0.62, 0.45 * sys_alpha),
                         _ => ink,
                     };
 
-                    if head.is_cymbal {
+                    if status == NoteStatus::Missed && !head.is_cymbal {
+                        // Missed drum note: dark midnight-glass interior inside the vivid glowing coral-red ring!
+                        painter.reset();
+                        painter.hollow = false;
+                        painter.set_translation(Vec3::new(nx, ny, 29.0));
+                        painter.set_color(Color::srgba(0.035, 0.060, 0.120, 0.92 * sys_alpha));
+                        painter.circle(5.1);
+                    } else if head.is_cymbal {
                         // Crisp bold X notehead for Hi-Hat / Ride / Crash
                         let r = 5.4;
                         draw_line_z(painter, nx - r, ny - r, nx + r, ny + r, 29.0, 2.6, head_col);
@@ -1382,8 +1420,12 @@ pub fn render_sheet_music_panel(
                         painter.reset();
                         painter.hollow = false;
                         painter.set_translation(Vec3::new(nx, ny, 29.2));
-                        painter.set_color(accent_col);
-                        painter.circle(2.5);
+                        painter.set_color(if status == NoteStatus::Missed {
+                            head_col
+                        } else {
+                            accent_col
+                        });
+                        painter.circle(2.2);
                     } else if chord.rhythm.is_hollow() {
                         // Authentic hollow tilted oval for Half / Dotted-Half / Whole drum notes
                         painter.reset();
@@ -1391,7 +1433,7 @@ pub fn render_sheet_music_panel(
                         painter.set_translation(Vec3::new(nx, ny, 28.9));
                         painter.set_rotation(Quat::from_rotation_z(0.32));
                         painter.set_scale(Vec3::new(1.32, 0.86, 1.0));
-                        painter.set_color(Color::linear_rgba(0.56, 0.54, 0.49, 0.98 * sys_alpha));
+                        painter.set_color(Color::srgba(0.035, 0.060, 0.120, 0.94 * sys_alpha));
                         painter.circle(4.6);
 
                         painter.reset();
@@ -1408,9 +1450,9 @@ pub fn render_sheet_music_panel(
                         painter.hollow = false;
                         painter.set_translation(Vec3::new(nx, ny, 29.2));
                         painter.set_color(accent_col);
-                        painter.circle(1.9);
+                        painter.circle(1.8);
                     } else {
-                        // Solid classic tilted musical oval notehead + lane color core gem
+                        // Luminous ice-silver / emerald tilted musical oval notehead + subtle lane core gem
                         painter.reset();
                         painter.hollow = false;
                         painter.set_translation(Vec3::new(nx, ny, 29.0));
@@ -1423,7 +1465,7 @@ pub fn render_sheet_music_panel(
                         painter.hollow = false;
                         painter.set_translation(Vec3::new(nx, ny, 29.2));
                         painter.set_color(accent_col);
-                        painter.circle(2.4);
+                        painter.circle(2.1);
                     }
 
                     // Augmentation dot for dotted rhythms (nudged into a space if note sits on a line!)
@@ -1466,7 +1508,7 @@ pub fn render_sheet_music_panel(
 
                     // Drum Roll tremolo slashes (`///`) + wavy extension line across duration
                     if head.is_roll {
-                        let roll_col = Color::linear_rgba(0.55, 0.28, 0.02, 0.98 * sys_alpha);
+                        let roll_col = Color::linear_rgba(2.35, 1.55, 0.28, 0.98 * sys_alpha);
                         for k in 0..3 {
                             let sy = if stem_down {
                                 stem_end_y + 10.5 + (k as f32) * 5.2
@@ -1515,16 +1557,16 @@ pub fn render_sheet_music_panel(
                 }
             }
 
-            // Draw bold horizontal rhythmic beams for grouped eighths/sixteenths (top or bottom)
+            // Draw crisp horizontal rhythmic beams for grouped eighths/sixteenths (top or bottom)
             for beam in &m.beams {
                 let x_off = if beam.stem_down { -5.2 } else { 5.6 };
                 let x0 = scratch.chord_xs[beam.start_chord] + x_off;
                 let x1 = scratch.chord_xs[beam.end_chord] + x_off;
                 let y = staff_bottom_y + beam.stem_end_y_rel;
-                draw_line_z(painter, x0, y, x1, y, 28.8, 4.4, ink);
+                draw_line_z(painter, x0, y, x1, y, 28.8, 3.0, ink);
 
                 // Secondary 16th-note beam segments step inward toward the staff
-                let sec_y = if beam.stem_down { y + 6.8 } else { y - 6.8 };
+                let sec_y = if beam.stem_down { y + 5.8 } else { y - 5.8 };
                 for ci in beam.start_chord..=beam.end_chord {
                     if m.chords[ci].rhythm.beam_level() >= 2 {
                         let cx0 = scratch.chord_xs[ci] + x_off;
@@ -1541,32 +1583,107 @@ pub fn render_sheet_music_panel(
                         } else {
                             cx0 - 11.0
                         };
-                        draw_line_z(painter, cx0, sec_y, cx1, sec_y, 28.8, 3.0, ink);
+                        draw_line_z(painter, cx0, sec_y, cx1, sec_y, 28.8, 2.2, ink);
                     }
                 }
             }
 
-            // Continuous cross-barline Playhead Cursor (zero jump between measures or line wraps!)
+            // Silky Smooth 14-Slice Exponential Gradient Playhead Sweep (ZERO stray dots over staff!)
             let draw_playhead = |painter: &mut ShapePainter, px: f32, alpha: f32| {
                 if alpha <= 0.02 {
                     return;
                 }
+                let a = alpha * sys_alpha;
+                let ph_bot = staff_bottom_y - 16.0;
+                let ph_top = staff_top_y + 34.0;
+                let ph_h = ph_top - ph_bot;
+                let ph_cy = (ph_bot + ph_top) * 0.5;
+
+                // 14-slice smooth exponential alpha gradient fade (`0.0 -> 0.24` across ~64 px behind playhead)
+                let trail_w = (px - staff_left).clamp(10.0, 64.0);
+                const SLICES: usize = 14;
+                let slice_w = trail_w / SLICES as f32;
+                let left_start = px - trail_w;
+                painter.reset();
+                painter.hollow = false;
+                for si in 0..SLICES {
+                    let u = (si as f32 + 0.5) / SLICES as f32;
+                    let fade_a = u.powf(2.1) * 0.24 * a;
+                    if fade_a <= 0.004 {
+                        continue;
+                    }
+                    let sx = left_start + (si as f32 + 0.5) * slice_w;
+                    painter.set_translation(Vec3::new(sx, ph_cy, 30.2));
+                    painter.set_color(Color::linear_rgba(0.14, 1.05, 1.70, fade_a));
+                    painter.rect(Vec2::new(slice_w + 0.35, ph_h));
+                }
+
+                // Ultra-fine smoothly fading top & bottom sweep trim hairlines (6-segment ramp)
+                const TRIM_SEGS: usize = 6;
+                let trim_step = trail_w / TRIM_SEGS as f32;
+                for ti in 0..TRIM_SEGS {
+                    let u = (ti as f32 + 0.6) / TRIM_SEGS as f32;
+                    let trim_col = Color::linear_rgba(0.30, 1.55, 2.35, u.powf(1.8) * 0.52 * a);
+                    let x0 = left_start + (ti as f32) * trim_step;
+                    let x1 = x0 + trim_step;
+                    draw_line_z(painter, x0, ph_bot, x1, ph_bot, 30.5, 1.0, trim_col);
+                    draw_line_z(painter, x0, ph_top, x1, ph_top, 30.5, 1.0, trim_col);
+                }
+
+                // Multi-layer soft cyan glow around bright white-cyan vertical playhead beam
                 draw_line_z(
                     painter,
                     px,
-                    staff_bottom_y - 18.0,
+                    ph_bot,
                     px,
-                    staff_top_y + 34.0,
-                    31.0,
-                    3.2,
-                    Color::linear_rgba(0.04, 0.68, 0.88, 0.96 * alpha * sys_alpha),
+                    ph_top,
+                    30.85,
+                    9.0,
+                    Color::linear_rgba(0.16, 1.15, 1.95, 0.14 * a),
                 );
+                draw_line_z(
+                    painter,
+                    px,
+                    ph_bot,
+                    px,
+                    ph_top,
+                    30.92,
+                    4.2,
+                    Color::linear_rgba(0.24, 1.55, 2.45, 0.36 * a),
+                );
+                draw_line_z(
+                    painter,
+                    px,
+                    ph_bot,
+                    px,
+                    ph_top,
+                    31.0,
+                    2.0,
+                    Color::linear_rgba(0.45, 2.25, 3.10, 0.96 * a),
+                );
+                draw_line_z(
+                    painter,
+                    px,
+                    ph_bot,
+                    px,
+                    ph_top,
+                    31.1,
+                    0.9,
+                    Color::linear_rgba(2.9, 3.3, 3.7, 0.94 * a),
+                );
+
+                // Crisp glowing cyan top orb (soft outer halo + cyan orb + bright white core)
                 painter.reset();
                 painter.hollow = false;
-                painter.set_translation(Vec3::new(px, staff_top_y + 36.0, 31.2));
-                painter.set_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
-                painter.set_color(Color::linear_rgba(0.08, 0.82, 0.98, 0.98 * alpha * sys_alpha));
-                painter.rect(Vec2::new(8.0, 8.0));
+                painter.set_translation(Vec3::new(px, ph_top + 2.0, 31.15));
+                painter.set_color(Color::linear_rgba(0.20, 1.45, 2.45, 0.24 * a));
+                painter.circle(8.2);
+                painter.set_translation(Vec3::new(px, ph_top + 2.0, 31.22));
+                painter.set_color(Color::linear_rgba(0.32, 2.15, 3.15, 0.98 * a));
+                painter.circle(4.6);
+                painter.set_translation(Vec3::new(px, ph_top + 2.0, 31.30));
+                painter.set_color(Color::linear_rgba(3.1, 3.5, 3.9, 0.96 * a));
+                painter.circle(2.1);
             };
 
             if is_active_measure {
@@ -1602,48 +1719,51 @@ pub fn render_sheet_music_panel(
         }
     }
 
-    // 4. Opaque Top Header Mask & Bottom Legend Mask (z = 35) so scrolling measures clip razor-clean!
+    // 4. Rounded Frosted Midnight-Glass Top Header & Bottom Footer Masks (z = 35) so scrolling measures clip razor-clean!
     let hdr_h = top_y - hdr_bot_y;
     painter.reset();
     painter.hollow = false;
+    painter.corner_radii = Vec4::new(14.0, 14.0, 0.0, 0.0);
     painter.set_translation(Vec3::new(cx, hdr_bot_y + hdr_h * 0.5, 35.0));
-    painter.set_color(Color::linear_rgba(0.012, 0.018, 0.042, 0.99));
+    painter.set_color(Color::srgba(0.024, 0.046, 0.098, 0.94));
     painter.rect(Vec2::new(width, hdr_h));
 
     let ftr_h = ftr_top_y - bot_y;
     painter.reset();
     painter.hollow = false;
+    painter.corner_radii = Vec4::new(0.0, 0.0, 14.0, 14.0);
     painter.set_translation(Vec3::new(cx, bot_y + ftr_h * 0.5, 35.0));
-    painter.set_color(Color::linear_rgba(0.012, 0.018, 0.042, 0.99));
+    painter.set_color(Color::srgba(0.024, 0.046, 0.098, 0.94));
     painter.rect(Vec2::new(width, ftr_h));
 
-    // Crisp outer glassmorphic frame border + inner header/footer divider rails (z = 36)
+    // Razor-crisp rounded glowing ice-cyan holographic outer frame + subtle translucent header/footer divider rules (z = 36)
     painter.reset();
     painter.hollow = true;
-    painter.thickness = 2.4;
+    painter.thickness = 1.4;
+    painter.corner_radii = panel_radii;
     painter.set_translation(Vec3::new(cx, total_cy, 36.0));
-    painter.set_color(Color::linear_rgba(0.24, 0.68, 0.92, 0.78));
+    painter.set_color(Color::srgba(0.40, 0.88, 1.0, 0.84));
     painter.rect(Vec2::new(width, total_h));
 
-    let rail_col = Color::linear_rgba(0.22, 0.62, 0.88, 0.66);
+    let rail_col = Color::srgba(0.38, 0.84, 1.0, 0.34);
     draw_line_z(
         painter,
-        left_x + 4.0,
+        left_x + 2.0,
         hdr_bot_y,
-        right_x - 4.0,
+        right_x - 2.0,
         hdr_bot_y,
         36.2,
-        1.8,
+        1.0,
         rail_col,
     );
     draw_line_z(
         painter,
-        left_x + 4.0,
+        left_x + 2.0,
         ftr_top_y,
-        right_x - 4.0,
+        right_x - 2.0,
         ftr_top_y,
         36.2,
-        1.8,
+        1.0,
         rail_col,
     );
 }

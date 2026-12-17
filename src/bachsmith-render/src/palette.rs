@@ -67,6 +67,7 @@ impl SheetDock {
         !matches!(self, SheetDock::Hidden)
     }
 
+    #[allow(dead_code)]
     pub const fn label(self) -> &'static str {
         match self {
             SheetDock::Hidden => "OFF",
@@ -268,27 +269,28 @@ pub fn progress_to_y(progress: f32) -> f32 {
     }
 }
 
-/// Curated 2026 neo-retro HDR emissive linear RGB palette (high saturation, crisp under ACES + Bloom).
+/// Curated 2026 Voxel-Crystalline Space Invaders Remake HDR emissive linear RGB palette
+/// (high saturation, unmistakable per-lane identity at 10 feet, crisp under ACES + Bloom).
 pub const fn lane_hdr_rgb(lane: LaneId) -> (f32, f32, f32) {
     match lane {
-        LaneId::Snare => (0.14, 2.35, 3.10),  // Electric Glacial Cyan
-        LaneId::Kick => (3.15, 1.12, 0.14),   // Solar Tangerine-Amber
-        LaneId::HiHat => (1.85, 2.85, 0.22),  // Acid Citrus-Lime
-        LaneId::Crash => (3.25, 0.24, 2.35),  // Hyper Plasma Magenta
-        LaneId::Ride => (0.95, 1.15, 3.35),   // Deep Cobalt-Violet
-        LaneId::Tom1 => (3.10, 0.48, 0.62),   // Crimson-Coral Laser
-        LaneId::Tom2 => (0.16, 2.65, 1.42),   // Mint-Emerald Neon
-        LaneId::Tom3 => (0.32, 1.55, 3.25),   // Cerulean Sky
+        LaneId::Snare => (0.14, 2.45, 3.30),  // Electric Glacial Cyan (Crab)
+        LaneId::Kick => (3.20, 1.22, 0.16),   // Solar Tangerine-Amber (Dreadnought / Shockwave)
+        LaneId::HiHat => (3.20, 0.28, 2.35),  // Hyper Neon Magenta (Squid)
+        LaneId::Crash => (3.35, 0.36, 1.65),  // Plasma Rose-Magenta (Boss UFO Mystery Ship)
+        LaneId::Ride => (1.12, 0.92, 3.35),   // Indigo-Cobalt Violet (Elite Winged Beetle)
+        LaneId::Tom1 => (0.28, 1.52, 3.35),   // Cerulean Ice-Blue (Crab Interceptor)
+        LaneId::Tom2 => (0.28, 3.05, 0.72),   // Acid Neon Green (Octopus)
+        LaneId::Tom3 => (2.05, 0.42, 3.40),   // Royal Crystalline Violet (Elite Beetle)
     }
 }
 
-/// Crisp deep armor body fill tinted cleanly to each lane (modern opaque glass-ceramic look).
+/// Crisp dark carbon-crystal armor body fill tinted subtly to each lane (faceted obsidian-crystal look).
 #[inline]
 pub fn lane_body_fill(lane: LaneId, alpha: f32) -> Color {
     let (r, g, b) = lane_hdr_rgb(lane);
     let max_c = r.max(g).max(b).max(1.0);
-    let scale = 0.20 / max_c;
-    Color::linear_rgba(0.015 + r * scale, 0.018 + g * scale, 0.032 + b * scale, alpha)
+    let scale = 0.16 / max_c;
+    Color::linear_rgba(0.012 + r * scale, 0.015 + g * scale, 0.028 + b * scale, alpha)
 }
 
 /// HDR emissive `Color` for a lane, scaled by `intensity` and `alpha`.
@@ -299,6 +301,7 @@ pub fn lane_hdr_color(lane: LaneId, intensity: f32, alpha: f32) -> Color {
 }
 
 /// Subtle translucent trough/rail color tinted toward a lane (never blooms).
+#[allow(dead_code)]
 #[inline]
 pub fn lane_dim_color(lane: LaneId, alpha: f32) -> Color {
     let (r, g, b) = lane_hdr_rgb(lane);
@@ -367,20 +370,30 @@ pub const fn lane_default_midi_note(lane: LaneId) -> u8 {
     }
 }
 
-/// Rich midnight-obsidian cosmic background (`ClearColor`) for crisp 2026 contrast.
-pub const CLEAR_VOID_COLOR: Color = Color::srgb(0.012, 0.016, 0.042);
+/// Rich midnight-indigo cosmic background (`ClearColor`) for crisp 2026 Remake contrast.
+pub const CLEAR_VOID_COLOR: Color = Color::srgb(0.010, 0.013, 0.036);
 
-/// Subtle architectural perspective grid color (never blooms).
-pub const GRID_LINE_COLOR: Color = Color::linear_rgba(0.032, 0.068, 0.155, 0.72);
+/// Subtle architectural perspective synth-grid color (never blooms).
+pub const GRID_LINE_COLOR: Color = Color::linear_rgba(0.034, 0.082, 0.190, 0.72);
 
 /// Impact target line HDR glow color.
-pub const IMPACT_LINE_COLOR: Color = Color::linear_rgba(0.65, 1.75, 2.55, 0.94);
+#[allow(dead_code)]
+pub const IMPACT_LINE_COLOR: Color = Color::linear_rgba(0.55, 1.85, 2.70, 0.94);
 
-/// Shield bunker healthy neon color.
-pub const DECK_HEALTHY_COLOR: Color = Color::linear_rgba(0.16, 1.30, 1.95, 0.92);
+/// Modular hexagonal energy shield healthy neon cyan rim color.
+pub const DECK_HEALTHY_COLOR: Color = Color::linear_rgba(0.18, 2.05, 2.85, 0.94);
+
+/// Modular hexagonal energy shield translucent honeycomb fill color.
+pub const SHIELD_HEX_FILL: Color = Color::linear_rgba(0.025, 0.22, 0.36, 0.56);
 
 /// Gentle non-punishing warm amber-coral ripple on misses.
-pub const DECK_SCORCH_COLOR: Color = Color::linear_rgba(2.35, 0.90, 0.30, 0.92);
+pub const DECK_SCORCH_COLOR: Color = Color::linear_rgba(2.45, 0.92, 0.30, 0.92);
 
 /// Crisp white-hot HDR core color.
-pub const LASER_WHITE_CORE: Color = Color::linear_rgba(3.40, 3.50, 3.80, 1.0);
+pub const LASER_WHITE_CORE: Color = Color::linear_rgba(3.55, 3.65, 3.95, 1.0);
+
+/// Electric ice-blue plasma exhaust & muzzle glow for the 2026 Player Starfighter.
+pub const STARFIGHTER_ICE_CYAN: Color = Color::linear_rgba(0.28, 2.35, 3.40, 1.0);
+
+/// Boss UFO & roll corona glowing cyan energy rim.
+pub const UFO_DOME_CYAN: Color = Color::linear_rgba(0.28, 2.45, 3.35, 0.95);
