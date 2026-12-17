@@ -21,6 +21,7 @@ mod midi_setup;
 mod palette;
 mod settings;
 mod sheet_music;
+mod sprites;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1398,8 +1399,9 @@ fn main() {
         .insert_resource(midi_setup)
         .init_resource::<FxState>()
         .init_resource::<HudDisplayState>()
+        .init_resource::<hud::HudAnimState>()
         .init_resource::<SheetRenderScratch>()
-        .add_systems(Startup, (setup_camera, hud::setup_hud))
+        .add_systems(Startup, (setup_camera, sprites::setup_sprite_pool, hud::setup_hud))
         .add_systems(
             Update,
             (
@@ -1408,11 +1410,13 @@ fn main() {
                 handle_control_inputs,
                 step_simulation,
                 render_arena_and_fx,
+                sprites::sync_game_sprites,
                 hud::update_front_end_ui,
                 hud::update_hud,
                 hud::update_track_controls_ui,
                 hud::update_song_picker_ui,
                 hud::update_midi_setup_ui,
+                hud::animate_hud_springs,
                 hud::update_sheet_chrome_ui,
             )
                 .chain(),
@@ -1518,10 +1522,18 @@ fn handle_ui_buttons(
     mut session: ResMut<GameSession>,
     mut fx: ResMut<FxState>,
     mut app_exit: MessageWriter<AppExit>,
-    interactions: Query<(&Interaction, &HudButtonAction), Changed<Interaction>>,
+    interactions: Query<
+        (
+            &Interaction,
+            &HudButtonAction,
+            Option<&ComputedNode>,
+            Option<&UiGlobalTransform>,
+        ),
+        Changed<Interaction>,
+    >,
 ) {
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    for (interaction, action) in &interactions {
+    for (interaction, action, computed_node, ui_transform) in &interactions {
         if *interaction != Interaction::Pressed {
             continue;
         }
@@ -1579,10 +1591,17 @@ fn handle_ui_buttons(
             HudButtonAction::SeekTimeline => {
                 if let Some(win) = windows.iter().next() {
                     if let Some(pos) = win.cursor_position() {
-                        // Top stack is inset 24 px left/right; timeline adds 12 px horizontal margin => 36 px each side.
-                        let left_edge = 36.0;
-                        let span = (win.width() - 72.0).max(1.0);
-                        let ratio = ((pos.x - left_edge) / span).clamp(0.0, 1.0) as f64;
+                        let ratio = if let (Some(node), Some(tf)) = (computed_node, ui_transform) {
+                            let inv_scale = node.inverse_scale_factor();
+                            let width_logical = (node.size().x * inv_scale).max(1.0);
+                            let center_x_logical = tf.translation.x * inv_scale;
+                            let left_edge = center_x_logical - width_logical * 0.5;
+                            ((pos.x - left_edge) / width_logical).clamp(0.0, 1.0) as f64
+                        } else {
+                            let bar_w = (win.width() * 0.42).clamp(1.0, 515.0);
+                            let left_edge = (win.width() - bar_w) * 0.5;
+                            ((pos.x - left_edge) / bar_w).clamp(0.0, 1.0) as f64
+                        };
                         let target_s = ratio * session.base_chart.song.duration_s;
                         session.seek_to_song_time(target_s, 1.2, &mut audio, &mut fx);
                     }
@@ -1635,6 +1654,9 @@ fn handle_ui_buttons(
             }
             HudButtonAction::ResetCalibrationDefaults => {
                 session.reset_calibration_defaults(&audio);
+            }
+            HudButtonAction::TogglePause => {
+                session.toggle_pause(&mut audio);
             }
             HudButtonAction::ResumeFromPause => {
                 if session.user_paused {
@@ -2440,7 +2462,8 @@ fn step_simulation(
         }
     }
 
-    // 6. Drain GameplayEvents into 2026 Neo-Retro Arcade FX & update transient animations
+    // 6. Sync streak-escalating electricity tier & drain GameplayEvents into transient FX
+    fx.sync_streak(session.gameplay.score.current_streak as u32, dt_wall_f32);
     let events = session.gameplay.drain_events();
     for event in &events {
         fx.ingest_event(event, &session.layout, session.kick_mode);
@@ -2537,6 +2560,7 @@ fn step_simulation(
     hud_state.auto_replay_remaining_s = session.auto_replay_timer_s;
     hud_state.input_status = format_input_status(&midi_connection_state, session.demo_bot.enabled);
     hud_state.snapshot = Some(snapshot);
+    hud_state.layout = Some(session.layout.clone());
 }
 
 fn format_input_status(state: &MidiConnectionState, demo_bot_enabled: bool) -> String {
@@ -2566,13 +2590,16 @@ fn render_arena_and_fx(
 ) {
     if session.app_screen != AppScreen::Playing {
         for mut tf in &mut camera_q {
+            tf.translation.x = 0.0;
             tf.translation.y = 0.0;
         }
         arena::render_menu_backdrop(&mut painter, time.elapsed_secs());
         return;
     }
+    let camera_kick = Vec2::new(fx.camera_kick_x, fx.camera_kick_y);
     for mut tf in &mut camera_q {
-        tf.translation.y = fx.camera_kick_y;
+        tf.translation.x = camera_kick.x;
+        tf.translation.y = camera_kick.y;
     }
     let Some(snapshot) = hud_state.snapshot.as_ref() else {
         return;
@@ -2584,14 +2611,14 @@ fn render_arena_and_fx(
         &fx,
         time.elapsed_secs(),
     );
-    // Counter-offset camera kick so the Sheet Music QA panel stays rock-steady and locked to its UI frame!
+    // Counter-offset 2D camera micro-punch so the Sheet Music QA panel stays rock-steady and locked to its UI frame!
     sheet_music::render_sheet_music_panel(
         &mut painter,
         &session.sheet_score,
         &session.sheet_statuses,
         snapshot.visual_song_time_s,
         session.sheet_dock,
-        fx.camera_kick_y,
+        camera_kick,
         time.elapsed_secs(),
         &mut sheet_scratch,
     );
