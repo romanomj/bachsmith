@@ -15,7 +15,9 @@ mod demo_bot;
 mod fixtures;
 mod fx;
 mod hud;
+mod keep_awake;
 mod library;
+mod midi_setup;
 mod palette;
 mod settings;
 mod sheet_music;
@@ -33,9 +35,10 @@ use bachsmith_chart::EffectiveChart;
 use bachsmith_core::{AudioClockSnapshot, CalibrationOffsets, LaneId, PadHitEvent};
 use bachsmith_gameplay::{filter_chart_lanes, GameplayState, NoteStatus, TimingConfig};
 use bachsmith_midi::{
-    MidiConnectionState, MidiHitEvent, MidiInputPipeline, PadMappingConfig, WinMmMidiSource,
-    CALIBRATION_OFFSET_MAX_MS, CALIBRATION_OFFSET_MIN_MS,
+    list_input_ports, MidiConnectionState, MidiHitEvent, MidiInputPipeline, PadMappingConfig,
+    RawMidiEvent, WinMmMidiSource, CALIBRATION_OFFSET_MAX_MS, CALIBRATION_OFFSET_MIN_MS,
 };
+use bevy::app::AppExit;
 use bevy::camera::{Hdr, OrthographicProjection, Projection, ScalingMode};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -46,9 +49,11 @@ use bevy_vector_shapes::prelude::*;
 use crate::demo_bot::DemoBot;
 use crate::fx::FxState;
 use crate::hud::{
-    HudButtonAction, HudDisplayState, SongBannerState, SongPickerEntry, MAX_SONG_PICKER_ROWS,
+    AppScreen, HudButtonAction, HudDisplayState, SongBannerState, SongPickerEntry,
+    MAIN_MENU_ITEM_COUNT, MAX_SONG_PICKER_ROWS, SPLASH_DURATION_S,
 };
 use crate::library::SongLibrary;
+use crate::midi_setup::MidiSetupState;
 use crate::palette::{
     lane_default_midi_note, lane_short_label, KickDisplayMode, LaneLayout, SheetDock,
     CLEAR_VOID_COLOR, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
@@ -85,21 +90,86 @@ struct PracticeLoop {
     b_time_s: Option<f64>,
 }
 
-/// Thread-safe Bevy `Resource` bridging the live WinMM TD-07KV MIDI pipeline (`Send`, `!Sync`).
+/// Thread-safe Bevy `Resource` bridging the live OS USB MIDI pipeline (`Send`, `!Sync`)
+/// plus persistent install-level `bachsmith.midi-map.json` pad-to-lane mapping.
 #[derive(Resource)]
 struct MidiBridge {
     pipeline: Mutex<MidiInputPipeline>,
+    config: PadMappingConfig,
+    map_path: PathBuf,
 }
 
 impl MidiBridge {
-    fn new_td07_live() -> Self {
-        let config = PadMappingConfig::from_json_str(TD07KV_MAPPING_JSON)
+    fn default_td07_config() -> PadMappingConfig {
+        let mut config = PadMappingConfig::from_json_str(TD07KV_MAPPING_JSON)
             .expect("embedded docs/interfaces/td07kv-default-mapping.json must be valid");
-        let source = WinMmMidiSource::new(None, config.preferred_port_patterns.clone());
-        let pipeline = MidiInputPipeline::new(Box::new(source), config)
-            .expect("embedded TD-07KV mapping must build HitMapper");
+        // Accept all MIDI channels by default in live play so non-channel-10 kits & USB-MIDI
+        // adapters work plug-and-play on macOS & Windows without manual channel hunting.
+        config.accept_all_channels = true;
+        config
+    }
+
+    fn new_live(preferred_port: Option<String>, map_path: PathBuf) -> Self {
+        let config = if map_path.is_file() {
+            match PadMappingConfig::from_json_path(&map_path) {
+                Ok(loaded) => {
+                    eprintln!(
+                        "bachsmith-render: loaded custom MIDI kit mapping from {}",
+                        map_path.display()
+                    );
+                    loaded
+                }
+                Err(err) => {
+                    eprintln!(
+                        "bachsmith-render: ignoring invalid MIDI mapping at {} ({err}); using defaults",
+                        map_path.display()
+                    );
+                    Self::default_td07_config()
+                }
+            }
+        } else {
+            Self::default_td07_config()
+        };
+
+        let source = WinMmMidiSource::new(preferred_port, config.preferred_port_patterns.clone());
+        let pipeline = MidiInputPipeline::new(Box::new(source), config.clone())
+            .expect("validated MIDI mapping must build HitMapper");
         Self {
             pipeline: Mutex::new(pipeline),
+            config,
+            map_path,
+        }
+    }
+
+    fn config_clone(&self) -> PadMappingConfig {
+        self.config.clone()
+    }
+
+    fn reload_and_save_config(&mut self, cfg: PadMappingConfig) {
+        if let Ok(mut guard) = self.pipeline.lock() {
+            if let Err(err) = guard.reload_mapping(cfg.clone()) {
+                eprintln!("bachsmith-render: failed to reload MIDI mapping ({err})");
+                return;
+            }
+        }
+        self.config = cfg;
+        if let Err(err) = self.config.save_json_path(&self.map_path) {
+            eprintln!(
+                "bachsmith-render: failed to save MIDI mapping to {} ({err})",
+                self.map_path.display()
+            );
+        }
+    }
+
+    fn set_preferred_port(&self, port_name: Option<String>) {
+        if let Ok(mut guard) = self.pipeline.lock() {
+            guard.set_preferred_port(port_name);
+        }
+    }
+
+    fn request_reconnect(&self) {
+        if let Ok(mut guard) = self.pipeline.lock() {
+            guard.request_reconnect();
         }
     }
 }
@@ -556,6 +626,10 @@ struct GameSession {
     layout: LaneLayout,
     demo_bot: DemoBot,
     auto_replay_timer_s: Option<f32>,
+    app_screen: AppScreen,
+    splash_elapsed_s: f32,
+    main_menu_cursor: usize,
+    raw_midi_scratch: Vec<RawMidiEvent>,
     midi_scratch: Vec<MidiHitEvent>,
     hit_scratch: Vec<PadHitEvent>,
 }
@@ -576,14 +650,11 @@ impl GameSession {
             .get(song_index)
             .expect("SongLibrary always contains at least 3 built-in synthetic fixtures");
         let base_chart = entry.chart.clone();
-        let audio_path = entry.audio_path.clone();
-        let is_synthetic = entry.is_synthetic;
-
         let (imported_lanes, imported_lane_note_counts, enabled_lanes) =
             inspect_imported_lanes(&base_chart);
         let filtered = filter_chart_lanes(&base_chart, &enabled_lanes);
 
-        let mut gameplay =
+        let gameplay =
             GameplayState::new(filtered, TimingConfig::default(), settings.calibration);
         let kick_mode = settings.kick_mode;
         let sheet_dock = settings.sheet_dock;
@@ -596,104 +667,24 @@ impl GameSession {
         let playback_rate = settings.playback_rate;
         let start_s = gameplay.launch_start_song_time_s(playback_rate);
         let demo_bot = DemoBot::new(&gameplay.chart, settings.demo_bot_on_startup);
-        let title = base_chart.song.title.clone();
-        let track_count = imported_lanes.len();
         audio.set_master_gain(settings.master_gain);
+        audio.cancel_pending_and_unload();
 
-        let (clock, song_banner) = if let Some(path) = audio_path.as_deref() {
-            match audio.request_load_and_start(path, start_s, playback_rate) {
-                AudioLoadRequest::LoadedInstant(snap) => {
-                    gameplay.reset(snap.seek_epoch);
-                    (
-                        snap,
-                        Some(SongBannerState {
-                            title: title.clone(),
-                            subtitle: format!(
-                                "[{}/{}]  |  {track_count} Tracks Active  |  {:.2}x",
-                                song_index + 1,
-                                library.len(),
-                                playback_rate
-                            ),
-                            loading: false,
-                            age_s: 0.0,
-                            duration_s: SONG_BANNER_DURATION_S,
-                        }),
-                    )
-                }
-                AudioLoadRequest::LoadingAsync => (
-                    AudioClockSnapshot {
-                        song_time_s: start_s,
-                        qpc_instant: Instant::now(),
-                        playback_rate,
-                        playing: false,
-                        seek_epoch: 0,
-                    },
-                    Some(SongBannerState {
-                        title: title.clone(),
-                        subtitle: format!(
-                            "[{}/{}]  |  Preparing backing track ({track_count} tracks)...",
-                            song_index + 1,
-                            library.len()
-                        ),
-                        loading: true,
-                        age_s: 0.0,
-                        duration_s: 15.0,
-                    }),
-                ),
-                AudioLoadRequest::FallbackSynth => (
-                    AudioClockSnapshot {
-                        song_time_s: start_s,
-                        qpc_instant: Instant::now(),
-                        playback_rate,
-                        playing: true,
-                        seek_epoch: 0,
-                    },
-                    Some(SongBannerState {
-                        title: title.clone(),
-                        subtitle: format!(
-                            "[{}/{}]  |  {track_count} Tracks Active (Synth Clock)",
-                            song_index + 1,
-                            library.len()
-                        ),
-                        loading: false,
-                        age_s: 0.0,
-                        duration_s: SONG_BANNER_DURATION_S,
-                    }),
-                ),
-            }
-        } else {
-            audio.cancel_pending_and_unload();
-            (
-                AudioClockSnapshot {
-                    song_time_s: start_s,
-                    qpc_instant: Instant::now(),
-                    playback_rate,
-                    playing: true,
-                    seek_epoch: 0,
-                },
-                Some(SongBannerState {
-                    title: title.clone(),
-                    subtitle: format!(
-                        "[{}/{}]  |  {track_count} Tracks Active (Synthetic Demo)",
-                        song_index + 1,
-                        library.len()
-                    ),
-                    loading: false,
-                    age_s: 0.0,
-                    duration_s: SONG_BANNER_DURATION_S,
-                }),
-            )
+        // Keep transport idle on startup until the player chooses a song from the Main Menu!
+        let clock = AudioClockSnapshot {
+            song_time_s: start_s,
+            qpc_instant: Instant::now(),
+            playback_rate,
+            playing: false,
+            seek_epoch: 0,
         };
+        let song_banner = None;
 
         eprintln!(
-            "bachsmith-render: library ready ({} local + {} synthetic = {} songs); starting [{}/{}] '{}' ({})",
+            "bachsmith-render: library ready ({} local + {} synthetic = {} songs); showing splash & main menu",
             library.local_count(),
             library.len().saturating_sub(library.local_count()),
             library.len(),
-            song_index + 1,
-            library.len(),
-            base_chart.song.title,
-            if is_synthetic { "synthetic" } else { "local" }
         );
 
         let song_picker_entries: Vec<SongPickerEntry> = library
@@ -746,9 +737,38 @@ impl GameSession {
             layout,
             demo_bot,
             auto_replay_timer_s: None,
+            app_screen: AppScreen::Splash,
+            splash_elapsed_s: 0.0,
+            main_menu_cursor: 0,
+            raw_midi_scratch: Vec::with_capacity(64),
             midi_scratch: Vec::with_capacity(64),
             hit_scratch: Vec::with_capacity(64),
         }
+    }
+
+    /// Launch directly into gameplay for `index` from the Main Menu / Song Picker.
+    fn start_song_from_menu(&mut self, index: usize, audio: &mut AudioBridge, fx: &mut FxState) {
+        self.app_screen = AppScreen::Playing;
+        self.song_picker_open = false;
+        self.tracks_drawer_open = false;
+        self.user_paused = false;
+        self.unpause_countdown_s = None;
+        self.switch_song(index, audio, fx);
+    }
+
+    /// Cleanly stop active playback & audio and return to the Main Menu.
+    fn return_to_main_menu(&mut self, audio: &mut AudioBridge, fx: &mut FxState) {
+        audio.cancel_pending_and_unload();
+        self.clock.playing = false;
+        self.user_paused = false;
+        self.unpause_countdown_s = None;
+        self.tracks_drawer_open = false;
+        self.song_picker_open = false;
+        self.song_banner = None;
+        self.auto_replay_timer_s = None;
+        self.practice_loop = None;
+        fx.clear();
+        self.app_screen = AppScreen::MainMenu;
     }
 
     fn save_settings(&mut self) {
@@ -1340,7 +1360,9 @@ impl GameSession {
 }
 
 fn main() {
+    let _keep_awake = keep_awake::KeepAwakeGuard::acquire();
     let settings_path = AppSettings::default_path();
+    let midi_map_path = AppSettings::default_midi_map_path();
     let settings = AppSettings::load_from_path(&settings_path);
     let initial_window_mode = if settings.fullscreen {
         WindowMode::BorderlessFullscreen(MonitorSelection::Current)
@@ -1349,6 +1371,13 @@ fn main() {
     };
     let library = SongLibrary::discover_default();
     let mut audio = AudioBridge::new_with_preference(settings.audio_device_id.as_deref());
+    let midi_bridge = MidiBridge::new_live(settings.midi_port_name.clone(), midi_map_path);
+    let mut midi_setup = MidiSetupState {
+        selected_port: settings.midi_port_name.clone(),
+        available_ports: list_input_ports().unwrap_or_default(),
+        ..MidiSetupState::default()
+    };
+    midi_setup.sync_from_config(&midi_bridge.config);
     let session = GameSession::new(library, &mut audio, settings, settings_path);
 
     App::new()
@@ -1365,7 +1394,8 @@ fn main() {
         .add_plugins(Shape2dPlugin::default())
         .insert_resource(audio)
         .insert_resource(session)
-        .insert_resource(MidiBridge::new_td07_live())
+        .insert_resource(midi_bridge)
+        .insert_resource(midi_setup)
         .init_resource::<FxState>()
         .init_resource::<HudDisplayState>()
         .init_resource::<SheetRenderScratch>()
@@ -1378,9 +1408,11 @@ fn main() {
                 handle_control_inputs,
                 step_simulation,
                 render_arena_and_fx,
+                hud::update_front_end_ui,
                 hud::update_hud,
                 hud::update_track_controls_ui,
                 hud::update_song_picker_ui,
+                hud::update_midi_setup_ui,
                 hud::update_sheet_chrome_ui,
             )
                 .chain(),
@@ -1445,15 +1477,47 @@ fn setup_camera(mut commands: Commands) {
     ));
 }
 
+fn open_midi_setup(
+    session: &mut GameSession,
+    audio: &mut AudioBridge,
+    midi: &MidiBridge,
+    midi_setup: &mut MidiSetupState,
+) {
+    midi_setup.open = true;
+    midi_setup.available_ports = list_input_ports().unwrap_or_default();
+    midi_setup.rescan_timer_s = 0.0;
+    midi_setup.confirmation = None;
+    midi_setup.sync_from_config(&midi.config);
+    session.tracks_drawer_open = false;
+    session.song_picker_open = false;
+    session.unpause_countdown_s = None;
+    if session.app_screen == AppScreen::Playing
+        && !session.user_paused
+        && !session.gameplay.song_finished
+    {
+        session.user_paused = true;
+        session.apply_transport_paused(true, audio);
+    }
+}
+
+fn close_midi_setup(midi_setup: &mut MidiSetupState) {
+    midi_setup.open = false;
+    midi_setup.pending_unmapped = None;
+    midi_setup.confirmation = None;
+}
+
 /// Handle mouse clicks on interactive HUD buttons (track pills, Study Tracks drawer, Song Picker,
-/// top-bar pills, clickable timeline seek, Pause M7 calibration).
-#[allow(clippy::type_complexity, deprecated)]
+/// Visual MIDI / Drum Kit Mapper, top-bar pills, clickable timeline seek, Pause M7 calibration).
+#[allow(clippy::too_many_arguments, clippy::type_complexity, deprecated)]
 fn handle_ui_buttons(
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut audio: ResMut<AudioBridge>,
+    mut midi: ResMut<MidiBridge>,
+    mut midi_setup: ResMut<MidiSetupState>,
     mut session: ResMut<GameSession>,
     mut fx: ResMut<FxState>,
+    mut app_exit: MessageWriter<AppExit>,
     interactions: Query<(&Interaction, &HudButtonAction), Changed<Interaction>>,
 ) {
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -1483,8 +1547,12 @@ fn handle_ui_buttons(
                 session.song_picker_open = false;
             }
             HudButtonAction::SelectSong(idx) => {
-                session.song_picker_open = false;
-                session.switch_song(idx, &mut audio, &mut fx);
+                if session.app_screen != AppScreen::Playing {
+                    session.start_song_from_menu(idx, &mut audio, &mut fx);
+                } else {
+                    session.song_picker_open = false;
+                    session.switch_song(idx, &mut audio, &mut fx);
+                }
             }
             HudButtonAction::CycleSpeedPreset => {
                 session.cycle_speed_preset(&mut audio);
@@ -1576,42 +1644,132 @@ fn handle_ui_buttons(
             HudButtonAction::RestartSong => {
                 session.restart(&mut audio, &mut fx);
             }
+            HudButtonAction::ToggleMidiSetup => {
+                if midi_setup.open {
+                    close_midi_setup(&mut midi_setup);
+                } else {
+                    open_midi_setup(&mut session, &mut audio, &midi, &mut midi_setup);
+                }
+            }
+            HudButtonAction::CloseMidiSetup => {
+                close_midi_setup(&mut midi_setup);
+            }
+            HudButtonAction::RescanMidiPorts => {
+                midi_setup.available_ports = list_input_ports().unwrap_or_default();
+                midi_setup.rescan_timer_s = 0.0;
+                midi.request_reconnect();
+                midi_setup.confirmation = Some((
+                    format!(
+                        "Rescanned MIDI devices ({} found)",
+                        midi_setup.available_ports.len()
+                    ),
+                    2.2,
+                ));
+            }
+            HudButtonAction::SelectMidiPortAuto => {
+                midi_setup.selected_port = None;
+                midi.set_preferred_port(None);
+                session.settings.midi_port_name = None;
+                session.save_settings();
+                midi_setup.confirmation =
+                    Some(("MIDI Input set to AUTO (TD-07 / First USB MIDI)".to_string(), 2.5));
+            }
+            HudButtonAction::SelectMidiPort(idx) => {
+                if let Some(port_name) = midi_setup.available_ports.get(idx).cloned() {
+                    midi_setup.selected_port = Some(port_name.clone());
+                    midi.set_preferred_port(Some(port_name.clone()));
+                    session.settings.midi_port_name = Some(port_name.clone());
+                    session.save_settings();
+                    midi_setup.confirmation =
+                        Some((format!("Connecting to '{port_name}'..."), 2.5));
+                }
+            }
+            HudButtonAction::ToggleAcceptAllChannels => {
+                let mut cfg = midi.config_clone();
+                cfg.accept_all_channels = !cfg.accept_all_channels;
+                midi.reload_and_save_config(cfg);
+                midi_setup.sync_from_config(&midi.config);
+            }
+            HudButtonAction::MapStagedNoteToLane(lane) => {
+                let mut cfg = midi.config_clone();
+                if midi_setup
+                    .assign_staged_note_to_lane(&mut cfg, lane)
+                    .is_some()
+                {
+                    midi.reload_and_save_config(cfg);
+                    midi_setup.sync_from_config(&midi.config);
+                } else {
+                    midi_setup.pad_flash[lane.as_index()] = 0.85;
+                    midi_setup.confirmation = Some((
+                        format!(
+                            "Strike a physical pad on your kit first, then click {} to map it!",
+                            lane_short_label(lane)
+                        ),
+                        3.0,
+                    ));
+                }
+            }
+            HudButtonAction::StartFreshMidiWizard => {
+                let mut cfg = midi.config_clone();
+                cfg.clear_all_lane_assignments();
+                midi.reload_and_save_config(cfg);
+                midi_setup.pending_unmapped = None;
+                midi_setup.last_observed = None;
+                midi_setup.sync_from_config(&midi.config);
+                midi_setup.confirmation = Some((
+                    "FRESH WIZARD READY! Strike your first drum pad to map it...".to_string(),
+                    4.0,
+                ));
+            }
+            HudButtonAction::ResetDefaultMidiMapping => {
+                let cfg = MidiBridge::default_td07_config();
+                midi.reload_and_save_config(cfg);
+                midi_setup.pending_unmapped = None;
+                midi_setup.last_observed = None;
+                midi_setup.sync_from_config(&midi.config);
+                midi_setup.confirmation =
+                    Some(("Restored Roland TD-07KV default pad mapping!".to_string(), 3.0));
+            }
+            HudButtonAction::SkipSplash => {
+                if session.app_screen == AppScreen::Splash {
+                    session.app_screen = AppScreen::MainMenu;
+                }
+            }
+            HudButtonAction::MenuSelectSong => {
+                session.main_menu_cursor = 0;
+                session.song_picker_open = true;
+                session.tracks_drawer_open = false;
+                session.song_picker_cursor = session
+                    .song_index
+                    .min(session.song_picker_entries.len().saturating_sub(1));
+            }
+            HudButtonAction::MenuConfigureKit => {
+                session.main_menu_cursor = 1;
+                open_midi_setup(&mut session, &mut audio, &midi, &mut midi_setup);
+            }
+            HudButtonAction::MenuQuit => {
+                session.main_menu_cursor = 2;
+                app_exit.write(AppExit::Success);
+            }
+            HudButtonAction::ReturnToMainMenu => {
+                session.return_to_main_menu(&mut audio, &mut fx);
+            }
         }
     }
 }
 
-/// Handle global keyboard controls & Study Tracks drawer keyboard navigation.
+/// Handle global keyboard controls & drawer / Visual MIDI Kit Setup keyboard navigation.
+#[allow(clippy::too_many_arguments)]
 fn handle_control_inputs(
     keys: Res<ButtonInput<KeyCode>>,
     mut audio: ResMut<AudioBridge>,
+    mut midi: ResMut<MidiBridge>,
+    mut midi_setup: ResMut<MidiSetupState>,
     mut session: ResMut<GameSession>,
     mut fx: ResMut<FxState>,
+    mut app_exit: MessageWriter<AppExit>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
-    // Toggle Big-Screen Song Picker Drawer (`M`)
-    if keys.just_pressed(KeyCode::KeyM) {
-        session.song_picker_open = !session.song_picker_open;
-        if session.song_picker_open {
-            session.tracks_drawer_open = false;
-            session.song_picker_cursor = session
-                .song_index
-                .min(session.song_picker_entries.len().saturating_sub(1));
-        }
-        return;
-    }
-
-    // Toggle Study Tracks Drawer (`T`)
-    if keys.just_pressed(KeyCode::KeyT) {
-        session.tracks_drawer_open = !session.tracks_drawer_open;
-        if session.tracks_drawer_open {
-            session.song_picker_open = false;
-        }
-        if session.drawer_cursor_idx >= session.imported_lanes.len() {
-            session.drawer_cursor_idx = 0;
-        }
-        return;
-    }
-
     // Fullscreen toggle works anytime and persists to local settings
     if keys.just_pressed(KeyCode::F11) {
         let mut is_fs = session.settings.fullscreen;
@@ -1631,6 +1789,83 @@ fn handle_control_inputs(
         session.save_settings();
     }
 
+    // Brief Splash Loading Pane: Space / Enter / Esc skips directly to the Main Menu
+    if session.app_screen == AppScreen::Splash {
+        if keys.just_pressed(KeyCode::Space)
+            || keys.just_pressed(KeyCode::Enter)
+            || keys.just_pressed(KeyCode::Escape)
+        {
+            session.app_screen = AppScreen::MainMenu;
+        }
+        return;
+    }
+
+    // Toggle Interactive Visual MIDI / Drum Kit Mapper (`C` or `F2`, keeping `A S D F Space J K L` free for keyboard drums!)
+    if keys.just_pressed(KeyCode::KeyC) || keys.just_pressed(KeyCode::F2) {
+        if midi_setup.open {
+            close_midi_setup(&mut midi_setup);
+        } else {
+            open_midi_setup(&mut session, &mut audio, &midi, &mut midi_setup);
+        }
+        return;
+    }
+
+    // When Visual MIDI / Drum Kit Setup Studio is open, capture Esc + drum shortcut keys to map staged notes!
+    if midi_setup.open {
+        if keys.just_pressed(KeyCode::Escape) {
+            close_midi_setup(&mut midi_setup);
+            return;
+        }
+        const MAP_KEY_BINDINGS: [(KeyCode, LaneId); 8] = [
+            (KeyCode::KeyA, LaneId::HiHat),
+            (KeyCode::KeyS, LaneId::Crash),
+            (KeyCode::KeyD, LaneId::Snare),
+            (KeyCode::KeyF, LaneId::Tom1),
+            (KeyCode::Space, LaneId::Kick),
+            (KeyCode::KeyJ, LaneId::Tom2),
+            (KeyCode::KeyK, LaneId::Tom3),
+            (KeyCode::KeyL, LaneId::Ride),
+        ];
+        for (code, lane) in MAP_KEY_BINDINGS {
+            if keys.just_pressed(code) {
+                let mut cfg = midi.config_clone();
+                if midi_setup
+                    .assign_staged_note_to_lane(&mut cfg, lane)
+                    .is_some()
+                {
+                    midi.reload_and_save_config(cfg);
+                    midi_setup.sync_from_config(&midi.config);
+                }
+                break;
+            }
+        }
+        return;
+    }
+
+    // Toggle Big-Screen Song Picker Drawer (`M`)
+    if keys.just_pressed(KeyCode::KeyM) {
+        session.song_picker_open = !session.song_picker_open;
+        if session.song_picker_open {
+            session.tracks_drawer_open = false;
+            session.song_picker_cursor = session
+                .song_index
+                .min(session.song_picker_entries.len().saturating_sub(1));
+        }
+        return;
+    }
+
+    // Toggle Study Tracks Drawer (`T`, gameplay only)
+    if session.app_screen == AppScreen::Playing && keys.just_pressed(KeyCode::KeyT) {
+        session.tracks_drawer_open = !session.tracks_drawer_open;
+        if session.tracks_drawer_open {
+            session.song_picker_open = false;
+        }
+        if session.drawer_cursor_idx >= session.imported_lanes.len() {
+            session.drawer_cursor_idx = 0;
+        }
+        return;
+    }
+
     // Song Picker Drawer keyboard navigation (`Up/Down`, `Enter/Space`, `Esc`)
     if session.song_picker_open {
         if keys.just_pressed(KeyCode::Escape) {
@@ -1648,8 +1883,41 @@ fn handle_control_inputs(
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
                 if let Some(entry) = session.song_picker_entries.get(session.song_picker_cursor) {
                     let target_idx = entry.index;
-                    session.song_picker_open = false;
-                    session.switch_song(target_idx, &mut audio, &mut fx);
+                    if session.app_screen != AppScreen::Playing {
+                        session.start_song_from_menu(target_idx, &mut audio, &mut fx);
+                    } else {
+                        session.song_picker_open = false;
+                        session.switch_song(target_idx, &mut audio, &mut fx);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Main Menu keyboard navigation (`Up/Down`, `Enter/Space`) — block gameplay hotkeys while on menu!
+    if session.app_screen == AppScreen::MainMenu {
+        if keys.just_pressed(KeyCode::ArrowUp) {
+            session.main_menu_cursor =
+                (session.main_menu_cursor + MAIN_MENU_ITEM_COUNT - 1) % MAIN_MENU_ITEM_COUNT;
+        }
+        if keys.just_pressed(KeyCode::ArrowDown) {
+            session.main_menu_cursor = (session.main_menu_cursor + 1) % MAIN_MENU_ITEM_COUNT;
+        }
+        if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
+            match session.main_menu_cursor {
+                0 => {
+                    session.song_picker_open = true;
+                    session.tracks_drawer_open = false;
+                    session.song_picker_cursor = session
+                        .song_index
+                        .min(session.song_picker_entries.len().saturating_sub(1));
+                }
+                1 => {
+                    open_midi_setup(&mut session, &mut audio, &midi, &mut midi_setup);
+                }
+                _ => {
+                    app_exit.write(AppExit::Success);
                 }
             }
         }
@@ -1796,10 +2064,12 @@ fn handle_control_inputs(
 }
 
 /// Core per-frame simulation step enforcing mandatory frame order + non-blocking async decode poll.
+#[allow(clippy::too_many_arguments)]
 fn step_simulation(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     midi: Res<MidiBridge>,
+    mut midi_setup: ResMut<MidiSetupState>,
     mut audio: ResMut<AudioBridge>,
     mut session: ResMut<GameSession>,
     mut fx: ResMut<FxState>,
@@ -1924,17 +2194,95 @@ fn step_simulation(
     let now = Instant::now().max(clock_copy.qpc_instant);
 
     session.hit_scratch.clear();
+    session.raw_midi_scratch.clear();
     session.midi_scratch.clear();
 
-    // 2a. Drain live TD-07KV USB MIDI hits
+    // 2a. Drain live OS USB MIDI hits (capturing raw packets too when Visual MIDI Setup is open!)
     let midi_connection_state = {
         let mut guard = midi
             .pipeline
             .lock()
             .expect("MIDI pipeline mutex should never poison");
-        guard.poll_hits(&mut session.midi_scratch, false);
+        let session_ref = session.as_mut();
+        if midi_setup.open {
+            guard.poll_hits_with_raw(
+                &mut session_ref.raw_midi_scratch,
+                &mut session_ref.midi_scratch,
+                true,
+            );
+        } else {
+            guard.poll_hits(&mut session_ref.midi_scratch, false);
+        }
         guard.connection_state()
     };
+
+    if midi_setup.open {
+        midi_setup.tick(dt_wall_f32);
+        midi_setup.connection_state = midi_connection_state.clone();
+        midi_setup.rescan_timer_s += dt_wall_f32;
+        if midi_setup.rescan_timer_s >= 1.5 {
+            midi_setup.rescan_timer_s = 0.0;
+            midi_setup.available_ports = list_input_ports().unwrap_or_default();
+        }
+        // Observe EVERY raw Note On (even on filtered channels or unmapped notes!) for the
+        // live "WHAT IS THIS DRUM?" guided wizard & instant visual kit flash!
+        for raw in &session.raw_midi_scratch {
+            if raw.is_note_on()
+                && raw.data1 <= 127
+                && raw.data2 >= midi.config.default_min_velocity
+            {
+                let mapped_lane = midi.config.lane_for_note(raw.data1);
+                midi_setup.observe_midi_note(
+                    raw.data1,
+                    raw.channel_1based(),
+                    raw.data2,
+                    mapped_lane,
+                );
+            }
+        }
+        session.raw_midi_scratch.clear();
+        session.midi_scratch.clear();
+    }
+
+    // Splash & Main Menu screens: advance splash timer, keep MIDI live for Configure Kit, skip gameplay simulation!
+    if session.app_screen != AppScreen::Playing {
+        if session.app_screen == AppScreen::Splash {
+            session.splash_elapsed_s += dt_wall_f32;
+            if session.splash_elapsed_s >= SPLASH_DURATION_S {
+                session.app_screen = AppScreen::MainMenu;
+            }
+        }
+        session.midi_scratch.clear();
+        let snapshot_now = Instant::now().max(session.clock.qpc_instant);
+        hud_state.app_screen = session.app_screen;
+        hud_state.splash_progress = (session.splash_elapsed_s / SPLASH_DURATION_S).clamp(0.0, 1.0);
+        hud_state.main_menu_cursor = session.main_menu_cursor;
+        hud_state.song_count = session.library.len();
+        hud_state.song_index_1based = session.song_index + 1;
+        hud_state.song_picker_open = session.song_picker_open;
+        hud_state.song_picker_cursor = session.song_picker_cursor;
+        hud_state.midi_setup_open = midi_setup.open;
+        if hud_state.song_picker_entries.len() != session.song_picker_entries.len() {
+            hud_state.song_picker_entries = session.song_picker_entries.clone();
+        }
+        hud_state.menu_midi_status = match &midi_connection_state {
+            MidiConnectionState::Connected { port_name, .. } => {
+                format!("MIDI Ready: {port_name}  |  {} Songs Loaded", session.library.len())
+            }
+            _ => format!(
+                "No MIDI Kit Detected (Use Configure Kit or Keyboard)  |  {} Songs Loaded",
+                session.library.len()
+            ),
+        };
+        if hud_state.snapshot.is_none() {
+            hud_state.snapshot = Some(
+                session
+                    .gameplay
+                    .build_render_snapshot(&session.clock, snapshot_now),
+            );
+        }
+        return;
+    }
 
     let mut human_hit_received = false;
     let mut summary_pad_action: Option<LaneId> = None;
@@ -1942,7 +2290,8 @@ fn step_simulation(
     for i in 0..session.midi_scratch.len() {
         let ev = session.midi_scratch[i];
         if let Ok(pad_hit) = PadHitEvent::try_from(ev) {
-            if session.tracks_drawer_open
+            if midi_setup.open
+                || session.tracks_drawer_open
                 || session.song_picker_open
                 || session.user_paused
                 || session.unpause_countdown_s.is_some()
@@ -1959,8 +2308,9 @@ fn step_simulation(
     }
     session.midi_scratch.clear();
 
-    // 2b. Collect keyboard drum pad hits (disabled while drawers, Pause, or 3-2-1 Count-In own focus)
-    if !session.tracks_drawer_open
+    // 2b. Collect keyboard drum pad hits (disabled while drawers, MIDI Setup, Pause, or Count-In own focus)
+    if !midi_setup.open
+        && !session.tracks_drawer_open
         && !session.song_picker_open
         && !session.user_paused
         && session.unpause_countdown_s.is_none()
@@ -2177,6 +2527,10 @@ fn step_simulation(
     hud_state.countdown_remaining_s = session.unpause_countdown_s;
     hud_state.song_picker_open = session.song_picker_open;
     hud_state.song_picker_cursor = session.song_picker_cursor;
+    hud_state.midi_setup_open = midi_setup.open;
+    hud_state.app_screen = session.app_screen;
+    hud_state.splash_progress = 1.0;
+    hud_state.main_menu_cursor = session.main_menu_cursor;
     if hud_state.song_picker_entries.len() != session.song_picker_entries.len() {
         hud_state.song_picker_entries = session.song_picker_entries.clone();
     }
@@ -2210,6 +2564,13 @@ fn render_arena_and_fx(
     mut camera_q: Query<&mut Transform, With<Camera2d>>,
     mut painter: ShapePainter,
 ) {
+    if session.app_screen != AppScreen::Playing {
+        for mut tf in &mut camera_q {
+            tf.translation.y = 0.0;
+        }
+        arena::render_menu_backdrop(&mut painter, time.elapsed_secs());
+        return;
+    }
     for mut tf in &mut camera_q {
         tf.translation.y = fx.camera_kick_y;
     }

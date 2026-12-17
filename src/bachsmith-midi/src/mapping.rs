@@ -160,6 +160,95 @@ impl PadMappingConfig {
         }
         Ok(())
     }
+
+    /// Map any MIDI note (`0..=127`) to `lane` (supporting unlimited many-to-one mappings,
+    /// e.g. mapping Tom 1, Tom 2, and Tom 3 all to `LaneId::Tom1`).
+    ///
+    /// When updating an existing note entry, preserves its distinct physical `PadId` so mapping
+    /// multiple physical pads to the same lane never triggers false cross-pad debounce!
+    pub fn assign_note_to_lane(&mut self, note: u8, lane: LaneId) {
+        if note > 127 {
+            return;
+        }
+        if let Some(entry) = self.notes.iter_mut().find(|e| e.note == note) {
+            entry.lane = Some(lane);
+            // If user explicitly maps the hi-hat pedal note (zone Pedal) to a lane, allow pedal hits.
+            if entry.pad == PadId::HiHat
+                && (entry.zone == ZoneId::Pedal
+                    || entry.hihat_state == Some(HiHatState::PedalClose))
+            {
+                self.hihat_pedal_triggers_hit = true;
+            }
+        } else {
+            let pad = default_pad_for_lane(lane);
+            self.notes.push(NoteMappingEntry {
+                note,
+                pad,
+                zone: ZoneId::Head,
+                lane: Some(lane),
+                hihat_state: None,
+                label: format!("Custom Note {note} -> {}", lane.as_str()),
+            });
+            self.notes.sort_by_key(|e| e.note);
+        }
+    }
+
+    /// Remove the gameplay lane assignment for `note` (leaves debounce/pad settings intact).
+    pub fn unassign_note(&mut self, note: u8) {
+        if let Some(entry) = self.notes.iter_mut().find(|e| e.note == note) {
+            entry.lane = None;
+        }
+    }
+
+    /// Clear all note-to-lane assignments so a guided "What Is This Drum?" wizard starts fresh.
+    pub fn clear_all_lane_assignments(&mut self) {
+        for entry in &mut self.notes {
+            entry.lane = None;
+        }
+        self.hihat_pedal_triggers_hit = false;
+    }
+
+    /// Return the effective gameplay [`LaneId`] currently assigned to `note`, if any.
+    pub fn lane_for_note(&self, note: u8) -> Option<LaneId> {
+        let entry = self.notes.iter().find(|e| e.note == note)?;
+        let is_pedal = entry.pad == PadId::HiHat
+            && (entry.zone == ZoneId::Pedal || entry.hihat_state == Some(HiHatState::PedalClose));
+        if is_pedal && !self.hihat_pedal_triggers_hit {
+            return None;
+        }
+        entry.lane
+    }
+
+    /// Return all MIDI note numbers currently mapped to `lane` in ascending numeric order.
+    pub fn notes_for_lane(&self, lane: LaneId) -> Vec<u8> {
+        let mut out: Vec<u8> = self
+            .notes
+            .iter()
+            .filter_map(|e| {
+                let is_pedal = e.pad == PadId::HiHat
+                    && (e.zone == ZoneId::Pedal || e.hihat_state == Some(HiHatState::PedalClose));
+                if is_pedal && !self.hihat_pedal_triggers_hit {
+                    return None;
+                }
+                (e.lane == Some(lane)).then_some(e.note)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+fn default_pad_for_lane(lane: LaneId) -> PadId {
+    match lane {
+        LaneId::Kick => PadId::Kick,
+        LaneId::Snare => PadId::Snare,
+        LaneId::HiHat => PadId::HiHat,
+        LaneId::Tom1 => PadId::Tom1,
+        LaneId::Tom2 => PadId::Tom2,
+        LaneId::Tom3 => PadId::Tom3,
+        LaneId::Crash => PadId::Crash1,
+        LaneId::Ride => PadId::Ride,
+    }
 }
 
 /// Per-pad crosstalk debounce and minimum velocity thresholds.
@@ -358,9 +447,9 @@ impl HitMapper {
                     None
                 }
             } else if pad == PadId::HiHat && self.config.easy_mode_hihat {
-                // In Easy Mode, collapse all struck hi-hat articulations (open/closed, bow/edge)
-                // to `LaneId::HiHat` unless the user explicitly remapped the note to another lane.
-                entry.lane.or(Some(LaneId::HiHat))
+                // In Easy Mode, keep explicit `entry.lane` (including `None` when cleared during
+                // guided kit setup!) while collapsing all active hi-hat articulations to their lane.
+                entry.lane
             } else {
                 entry.lane
             };
@@ -499,5 +588,15 @@ impl MidiInputPipeline {
     /// Trigger an immediate port rescan / clean reconnect on the underlying source.
     pub fn request_reconnect(&mut self) {
         self.source.request_reconnect();
+    }
+
+    /// Switch the preferred MIDI input port (`None` = Auto-detect) and reconnect cleanly.
+    pub fn set_preferred_port(&mut self, port_name: Option<String>) {
+        self.source.set_preferred_port(port_name);
+    }
+
+    /// Borrow the active [`PadMappingConfig`].
+    pub fn config(&self) -> &PadMappingConfig {
+        self.mapper.config()
     }
 }
